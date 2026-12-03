@@ -1,0 +1,244 @@
+import asyncio
+import io
+import json
+from pathlib import Path
+
+import docx
+import pytest
+from PIL import Image
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+
+from app.core.cost_control import BudgetExceededError, CostTracker
+from app.core.observability import init_phoenix_tracing
+from app.db.models import UserMemory
+from app.schemas.facts import EducationEntry, TAExperience, VerifiedFactBank
+from app.services.cv.parser import parse_cv_deterministic
+from app.services.drafting.doc_engine import InProcessDocEditor
+from app.services.evaluator.scorer import check_cross_doc_coverage, score_alignment_deterministic
+from app.services.memory.store import add_user_rule, build_prompt_context, update_working_state
+from app.services.queue.worker import LocalAsyncQueue
+from app.services.search.logo_verifier import verify_image_bytes
+from app.services.search.router import MultiSearchRouter, SearchHit
+
+
+def _make_pdf_cv() -> bytes:
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    c.drawString(50, 780, "Arvin Zaheri")
+    c.drawString(50, 760, "arvin@example.com | https://github.com/arvin")
+    c.drawString(50, 740, "Urmia University - BSc Computer Engineering - GPA: 18.97/20")
+    c.drawString(50, 720, "Teaching Assistant for Data Structures")
+    c.drawString(50, 700, "Skills: Python, PyTorch, FastAPI")
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def _make_docx_cv() -> bytes:
+    d = docx.Document()
+    d.add_paragraph("Sara Ahmadi")
+    d.add_paragraph("sara@example.com")
+    d.add_paragraph("University of Tehran - GPA: 17.5/20")
+    d.add_paragraph("Volunteer mentoring for ACM chapter")
+    buf = io.BytesIO()
+    d.save(buf)
+    return buf.getvalue()
+
+
+def test_deterministic_cv_parser_pdf_and_docx() -> None:
+    bank_pdf, gaps_pdf = parse_cv_deterministic(_make_pdf_cv(), "cv.pdf")
+    assert bank_pdf.identity.email == "arvin@example.com"
+    assert bank_pdf.education[0].gpa == "18.97"
+    assert bank_pdf.ta_experience.has_ta is True
+    assert "ask_volunteer" in gaps_pdf
+
+    bank_docx, gaps_docx = parse_cv_deterministic(_make_docx_cv(), "cv.docx")
+    assert bank_docx.identity.email == "sara@example.com"
+    assert bank_docx.volunteer_work.has_volunteer is True
+    assert "ask_ta" in gaps_docx
+
+
+@pytest.mark.asyncio
+async def test_search_router_failover() -> None:
+    class FailingBackend:
+        name = "fail"
+
+        async def search(self, query: str, max_results: int = 5) -> list[SearchHit]:
+            raise RuntimeError("rate limited")
+
+    class WorkingBackend:
+        name = "backup"
+
+        async def search(self, query: str, max_results: int = 5) -> list[SearchHit]:
+            return [SearchHit(title="TU Delft MSc CS", url="https://tudelft.nl/cs", snippet="Courses", source="backup")]
+
+    router = MultiSearchRouter(backends=[FailingBackend(), WorkingBackend()])
+    hits = await router.search("TU Delft CS")
+    assert len(hits) == 1
+    assert hits[0].source == "backup"
+
+
+def test_zero_llm_logo_verifier() -> None:
+    good = io.BytesIO()
+    Image.new("RGBA", (128, 128), color=(0, 50, 120, 255)).save(good, format="PNG")
+    assert verify_image_bytes(good.getvalue()) is True
+
+    tiny = io.BytesIO()
+    Image.new("RGBA", (1, 1)).save(tiny, format="PNG")
+    assert verify_image_bytes(tiny.getvalue()) is False
+    assert verify_image_bytes(b"not-an-image") is False
+
+
+def test_two_tier_memory_and_i18n_parity() -> None:
+    mem = UserMemory(user_id="u1", lang="fa", fact_bank=VerifiedFactBank().model_dump())
+    for i in range(5):
+        update_working_state(mem, step=f"s{i}", turn_summary=f"turn {i}")
+    assert len(mem.turn_summaries) == 3
+
+    for i in range(12):
+        add_user_rule(mem, f"rule number {i}")
+    assert len(mem.user_rules) == 10
+
+    ctx = build_prompt_context(mem, ["education"])
+    assert "education" in ctx
+    assert "rec_inputs" not in ctx
+
+    i18n_dir = Path(__file__).resolve().parents[2] / "app" / "i18n"
+    en = json.loads((i18n_dir / "en.json").read_text(encoding="utf-8"))
+    fa = json.loads((i18n_dir / "fa.json").read_text(encoding="utf-8"))
+    assert set(en.keys()) == set(fa.keys())
+
+
+def test_doc_editor_humanizer_and_sepia_stats() -> None:
+    ed = InProcessDocEditor()
+    idx = ed.add_sentence("p1", "I leveraged a robust pipeline to foster innovation.")
+    with pytest.raises(ValueError):
+        ed.edit_sentence("p1", idx, "I leveraged a robust pipeline to foster innovations.")  # < 2 words changed
+
+    ed.edit_sentence("p1", idx, "I built a retrieval pipeline and tested error rates on 400 queries.")
+    st = ed.stats()
+    assert st.add_count == 1
+    assert st.edit_count == 1
+    assert st.is_clean is True
+
+    # Verify banned word + contrast detection
+    ed2 = InProcessDocEditor()
+    i2 = ed2.add_sentence("p1", "It is not just fast, but also robust.")
+    ed2.edit_sentence("p1", i2, "It is not just fast, but also a robust system.")
+    assert any("banned" in f or "contrast" in f for f in ed2.stats().flags)
+
+
+def test_alignment_and_cross_doc_coverage() -> None:
+    bank = VerifiedFactBank(
+        education=[EducationEntry(gpa="18.97", scale="20")],
+        ta_experience=TAExperience(has_ta=True),
+    )
+    score = score_alignment_deterministic(bank, None, sop_text="My research focuses on retrieval.")
+    assert 0 <= score.total_score <= 100
+
+    bad_cross = check_cross_doc_coverage(
+        bank,
+        sop_text="I had transferred credits from my prior university. " + "word " * 130,
+        rec_text="Great student. " * 30,
+    )
+    assert bad_cross.is_consistent is False
+    assert len(bad_cross.warnings) >= 2
+
+
+@pytest.mark.asyncio
+async def test_bounded_async_queue() -> None:
+    from app.db.session import init_db
+
+    await init_db()
+    q = LocalAsyncQueue()
+
+    async def _job():
+        await asyncio.sleep(0.01)
+        return {"ok": True}
+
+    job_id = await q.enqueue("u1", "pdf", _job)
+    await asyncio.sleep(0.05)
+    assert job_id
+
+
+def test_cost_control_and_phoenix_disabled_by_default() -> None:
+    tracker = CostTracker()
+    tracker.check_budget("u_cost")
+    cost = tracker.record_usage("u_cost", "openai:gpt-6.1-luna", input_tokens=1000, output_tokens=500)
+    assert cost > 0
+    assert tracker.get_user_spend("u_cost") == round(cost, 6)
+
+    tracker._user_spend["u_cost"] = 10.0
+    with pytest.raises(BudgetExceededError):
+        tracker.check_budget("u_cost")
+
+    assert init_phoenix_tracing() is False
+
+
+@pytest.mark.asyncio
+async def test_answer_validator_negative_skip() -> None:
+    from app.services.drafting.validator import validate_step_answer
+
+    res_en = await validate_step_answer("awaiting_ta_details", "no", lang="en")
+    assert res_en.is_valid is True and res_en.is_negative_skip is True
+
+    res_fa = await validate_step_answer("awaiting_ta_details", "ندارم", lang="fa")
+    assert res_fa.is_valid is True and res_fa.is_negative_skip is True
+
+
+def test_render_recommendation_docx(tmp_path) -> None:
+    from docx import Document
+    from app.services.rendering.docx_renderer import render_recommendation_docx
+
+    doc_dict = {
+        "metadata": {
+            "uni_name": "University of Kurdistan",
+            "uni_location": "Sanandaj, Iran",
+            "uni_address": "Pasdaran Blvd, Sanandaj, Iran",
+            "uni_postal_code": "6617715175",
+            "uni_phone": "+98 87 33664600",
+            "uni_domain": "uok.ac.ir",
+            "name": "Dr. Amanj Khoramian",
+            "contact": "Assistant Professor, Faculty of Engineering, University of Kurdistan",
+            "prof_email": "a.khoramian@uok.ac.ir",
+            "title": "Letter of Recommendation for Arvin Zaheri",
+        },
+        "section_order": ["salutation", "p1", "p2", "closing"],
+        "sections": {
+            "salutation": "To Whom It May Concern,",
+            "p1": "I am pleased to recommend Arvin Zaheri for graduate study.",
+            "p2": "He served as Teaching Assistant for Software Engineering with strong dedication.",
+            "closing": "Sincerely,",
+        },
+    }
+    out_docx = tmp_path / "rec.docx"
+    render_recommendation_docx(doc_dict, out_docx)
+    assert out_docx.exists() and out_docx.stat().st_size > 1000
+
+    parsed = Document(str(out_docx))
+    all_text = "\n".join(p.text for p in parsed.paragraphs)
+    for table in parsed.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                all_text += "\n" + cell.text
+    assert "University of Kurdistan" in all_text
+    assert "Pasdaran Blvd, Sanandaj, Iran" in all_text
+    assert "6617715175" in all_text
+    assert "+98 87 33664600" in all_text
+    assert "To Whom It May Concern," in all_text
+    assert "a.khoramian@uok.ac.ir" in all_text
+    assert "Dr. Amanj Khoramian" in all_text
+    # Ensure footer left cell does not duplicate "University of Kurdistan"
+    footer_left_text = parsed.tables[-1].rows[0].cells[0].text
+    assert footer_left_text.count("University of Kurdistan") == 1
+
+
+def test_logo_filename_filter() -> None:
+    from app.services.search.logo_verifier import _is_logo_filename
+
+    assert _is_logo_filename("File:UOK-logo.png") is True
+    assert _is_logo_filename("https://uok.ac.ir/documents/48716/48751/logo+%281%29.png/abc") is True
+    assert _is_logo_filename("University of Kurdistan.jpg") is False
+    assert _is_logo_filename("File:Commons-logo.svg") is False
+    assert _is_logo_filename("File:Campus_header_banner.jpg") is False

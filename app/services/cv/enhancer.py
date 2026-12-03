@@ -1,0 +1,210 @@
+"""LLM-powered CV input translator & rewriter (converts Persian/English answers and optimizes CV wording for target uni)."""
+
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent
+
+from app.core.config import settings
+from app.core.cost_control import cost_tracker
+from app.schemas.facts import EducationEntry, ProjectEntry, VerifiedFactBank, WorkOrResearchEntry
+
+
+class TranslatedTAEntry(BaseModel):
+    course: str
+    term: str = ""
+    professor: str = ""
+    duties: str
+
+
+class TranslatedVolunteerEntry(BaseModel):
+    org: str
+    role: str = ""
+    dates: str = ""
+    summary: str
+
+
+class CVEntry(BaseModel):
+    heading: str = ""
+    subheading: str = ""
+    bullets: list[str] = Field(default_factory=list)
+
+
+class CVSection(BaseModel):
+    title: str
+    entries: list[CVEntry] = Field(default_factory=list)
+
+
+class FullAcademicCV(BaseModel):
+    name: str
+    contact: str
+    sections: list[CVSection] = Field(default_factory=list)
+
+
+class OptimizedCVRewrite(BaseModel):
+    gpa: str = ""
+    scale: str = ""
+    city_country: str = ""
+    rewritten_projects: list[ProjectEntry] = Field(default_factory=list)
+    rewritten_work_or_research: list[WorkOrResearchEntry] = Field(default_factory=list)
+    refined_skills: list[str] = Field(default_factory=list)
+    new_awards: list[str] = Field(default_factory=list)
+    optimized_summary_notes: str = ""
+    changes_made: list[str] = Field(default_factory=list, description="3-5 concise bullets explaining what was improved in the CV.")
+
+
+async def translate_ta_to_english(raw_text: str, user_id: str) -> TranslatedTAEntry:
+    """Translate/normalize a Persian or English TA description into clean academic English."""
+    if raw_text.isascii():
+        return TranslatedTAEntry(course=raw_text[:180], duties=raw_text)
+    cost_tracker.check_budget(user_id)
+    agent = Agent(
+        settings.llm_default_model,
+        output_type=TranslatedTAEntry,
+        system_prompt=(
+            "Translate the student's Teaching Assistant description from Persian/mixed text into crisp, formal academic English. "
+            "Use ASCII only (no Persian characters). Never invent dates or metrics not stated."
+        ),
+    )
+    res = await agent.run(raw_text)
+    u = res.usage()
+    cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
+    return res.output
+
+
+async def translate_volunteer_to_english(raw_text: str, user_id: str) -> TranslatedVolunteerEntry:
+    """Translate/normalize a Persian or English volunteer description into clean academic English."""
+    if raw_text.isascii():
+        return TranslatedVolunteerEntry(org=raw_text[:120], summary=raw_text)
+    cost_tracker.check_budget(user_id)
+    agent = Agent(
+        settings.llm_default_model,
+        output_type=TranslatedVolunteerEntry,
+        system_prompt=(
+            "Translate the student's volunteer/community activity from Persian/mixed text into crisp, formal academic English. "
+            "Use ASCII only (no Persian characters). Never invent facts."
+        ),
+    )
+    res = await agent.run(raw_text)
+    u = res.usage()
+    cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
+    return res.output
+
+
+async def apply_cv_improvements(
+    bank: VerifiedFactBank,
+    user_reply: str,
+    user_id: str,
+    target_uni: str = "",
+    target_degrees: list[str] | None = None,
+    lang: str = "en",
+) -> tuple[VerifiedFactBank, list[str]]:
+    """
+    Use gpt-6.1-terra to integrate user answers AND rewrite/tighten CV bullets
+    to directly address target university priorities, returning (updated_bank, changes_made).
+    """
+    model_name = settings.llm_reasoning_model if settings.openai_api_key else settings.llm_default_model
+    cost_tracker.check_budget(user_id)
+    changes_lang = "Persian (Farsi)" if lang == "fa" else "English"
+    agent = Agent(
+        model_name,
+        output_type=OptimizedCVRewrite,
+        system_prompt=(
+            "You are an expert academic CV editor. Given the applicant's existing projects, work/research, "
+            "the target university/degree, and the user's new Persian or English input:\n"
+            "1. Extract and translate any new verified facts (projects, metrics, TA/research details, awards, GPA) into crisp academic English.\n"
+            "2. Significantly upgrade existing project and work/research bullets using strong action verbs, clear technical depth, "
+            "and alignment with the target degree—removing redundant or low-signal filler.\n"
+            "3. NEVER invent metrics, dates, or publications.\n"
+            f"4. In changes_made: list 3-5 concise bullets in {changes_lang} summarizing exactly what you improved."
+        ),
+    )
+    prompt = (
+        f"Target: {target_uni} | {target_degrees or []}\n"
+        f"Existing Projects: {[p.model_dump() for p in bank.projects]}\n"
+        f"Existing Work/Research: {[w.model_dump() for w in bank.work_experience]}\n"
+        f"User New Input:\n{user_reply}"
+    )
+    res = await agent.run(prompt)
+    u = res.usage()
+    cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)
+    patch = res.output
+
+    if patch.gpa:
+        if not bank.education:
+            bank.education.append(EducationEntry())
+        bank.education[0].gpa = patch.gpa
+        if patch.scale:
+            bank.education[0].scale = patch.scale
+    if patch.city_country:
+        bank.identity.city_country = patch.city_country
+    if patch.rewritten_projects:
+        bank.projects = patch.rewritten_projects[:8]
+    if patch.rewritten_work_or_research:
+        bank.work_experience = patch.rewritten_work_or_research[:8]
+    if patch.refined_skills:
+        bank.skills = list(dict.fromkeys(patch.refined_skills))[:30]
+    if patch.new_awards:
+        bank.awards = list(dict.fromkeys([*bank.awards, *patch.new_awards]))[:10]
+    if patch.optimized_summary_notes:
+        bank.raw_cv_text = f"{bank.raw_cv_text[:6500]}\n\n[OPTIMIZED ADDITIONS]:\n{patch.optimized_summary_notes}"
+    return bank, patch.changes_made
+
+
+async def generate_structured_cv_layout(
+    bank: VerifiedFactBank,
+    user_id: str,
+    target_uni: str = "",
+    target_degrees: list[str] | None = None,
+) -> FullAcademicCV:
+    """Build a full, rich, academic CV layout preserving all verified details, dates, coursework, and bullets."""
+    contact = " | ".join(
+        x
+        for x in [
+            bank.identity.city_country,
+            bank.identity.email,
+            bank.identity.phone,
+            bank.identity.github,
+            bank.identity.linkedin,
+            bank.identity.scholar,
+        ]
+        if x
+    )
+    if not (settings.openai_api_key or settings.gemini_api_key):
+        return FullAcademicCV(
+            name=bank.identity.full_name or "Applicant",
+            contact=contact,
+            sections=[
+                CVSection(
+                    title="Education",
+                    entries=[CVEntry(heading=e.university, subheading=f"{e.degree} {e.major}".strip(), bullets=[f"GPA: {e.gpa}/{e.scale}"] if e.gpa else []) for e in bank.education],
+                )
+            ],
+        )
+
+    model_name = settings.llm_reasoning_model if settings.openai_api_key else settings.llm_default_model
+    cost_tracker.check_budget(user_id)
+    agent = Agent(
+        model_name,
+        output_type=FullAcademicCV,
+        system_prompt=(
+            "You are a senior academic CV formatter. Build a complete, rich, publication-grade academic CV in English (ASCII only) "
+            "from the applicant's Structured FactBank and Full Raw CV Text.\n"
+            "STRICT RULES:\n"
+            "- Preserve ALL verified details: full Education (degree, university, graduation date, GPA, rank, selected coursework), "
+            "Bachelor's Final Project / Thesis (title, year, supervisor, all technical bullets, GitHub URL), "
+            "Engineering / Work / Research Experience (company, role, dates, location, and 2-4 crisp actionable bullets per role with 'Topic — detail' prefix), "
+            "Competitions & Teaching Assistantship (exact courses, terms, contest ranks), "
+            "Selected Software Projects, and Technical Skills, Languages & Certificates.\n"
+            "- Include any new additions from [OPTIMIZED ADDITIONS] or updated FactBank fields.\n"
+            "- Do NOT drop bullets or compress the CV into a 10-line stub. Keep every bullet concise, actionable, and de-AI'd (zero slop words, zero em dashes inside prose).\n"
+            "- NEVER invent facts, dates, or metrics."
+        ),
+    )
+    raw_block = f"\n\nFull Raw CV Text:\n{bank.raw_cv_text}" if bank.raw_cv_text else ""
+    prompt = (
+        f"Target: {target_uni} | {target_degrees or []}\n"
+        f"Structured FactBank:\n{bank.model_dump_json(exclude={'raw_cv_text'})}{raw_block}"
+    )
+    res = await agent.run(prompt)
+    u = res.usage()
+    cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)
+    return res.output

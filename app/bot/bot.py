@@ -1,0 +1,1410 @@
+"""Aiogram v3 Telegram bot with 3-step target intake, answer validation, render lock, and full CV/SOP/Recommendation flows."""
+
+import asyncio
+import json
+import re
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.cost_control import BudgetExceededError
+from app.core.logging import logger
+from app.db.models import UniversityKnowledge, UserMemory
+from app.db.session import async_session_factory, init_db
+from app.i18n import t
+from app.schemas.facts import EducationEntry, VerifiedFactBank
+from app.services.cv.enhancer import apply_cv_improvements, generate_structured_cv_layout, translate_ta_to_english, translate_volunteer_to_english
+from app.services.cv.parser import parse_cv_deterministic
+from app.services.drafting.validator import validate_step_answer
+from app.services.evaluator.scorer import evaluate_cv_comprehensive
+from app.services.memory.store import build_prompt_context, get_or_create_memory, update_working_state, upsert_fact_slice
+from app.services.recommender.prof_lookup import find_professor_email, lookup_professor_candidates
+from app.services.recommender.service import generate_recommendation_document
+from app.services.rendering.docx_renderer import render_recommendation_docx
+from app.services.rendering.pdf_renderer import render_academic_cv_pdf, render_document_pdf
+from app.services.search.logo_verifier import fetch_and_verify_university_header
+from app.services.search.program_finder import discover_relevant_programmes
+from app.services.search.router import MultiSearchRouter
+from app.services.search.university_research import make_cache_key, research_university_profile, slugify
+from app.services.sop.service import generate_sop_document
+
+dp = Dispatcher()
+_RENDERING_USERS: set[str] = set()
+
+
+def language_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🇮🇷 فارسی", callback_data="lang:fa"),
+                InlineKeyboardButton(text="🇺🇸 English", callback_data="lang:en"),
+            ]
+        ]
+    )
+
+
+def has_cv_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=t("btn_has_cv", lang), callback_data="cv_flow:upload"),
+                InlineKeyboardButton(text=t("btn_no_cv", lang), callback_data="cv_flow:scratch"),
+            ]
+        ]
+    )
+
+
+def yes_no_keyboard(lang: str, prefix: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=t("btn_yes", lang), callback_data=f"{prefix}:yes"),
+                InlineKeyboardButton(text=t("btn_no", lang), callback_data=f"{prefix}:no"),
+            ]
+        ]
+    )
+
+
+def skip_keyboard(lang: str, cb: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t("btn_skip", lang), callback_data=cb)]])
+
+
+_COUNTRY_FA_MAP = {
+    "آلمان": "Germany",
+    "هلند": "Netherlands",
+    "کانادا": "Canada",
+    "سوئیس": "Switzerland",
+    "انگلستان": "UK",
+    "بریتانیا": "UK",
+    "آمریکا": "USA",
+    "ایالات متحده": "USA",
+    "ایتالیا": "Italy",
+    "فرانسه": "France",
+    "سوئد": "Sweden",
+    "اتریش": "Austria",
+    "استرالیا": "Australia",
+    "اسپانیا": "Spain",
+}
+
+
+def _normalize_country(text: str) -> str:
+    cleaned = text.strip()
+    return _COUNTRY_FA_MAP.get(cleaned, cleaned)
+
+
+def improve_q_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=t("btn_ai_fill", lang), callback_data="improve:ai_fill")],
+            [InlineKeyboardButton(text=t("btn_skip", lang), callback_data="improve:skip")],
+        ]
+    )
+
+
+def rec_email_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=t("btn_find_rec_email", lang), callback_data="rec:find_email")],
+            [InlineKeyboardButton(text=t("btn_skip", lang), callback_data="rec:skip_email")],
+        ]
+    )
+
+
+def actions_keyboard(lang: str, show_improve: bool = True, is_improved: bool = False) -> InlineKeyboardMarkup:
+    rows = []
+    if show_improve:
+        rows.append([InlineKeyboardButton(text=t("btn_improve_cv", lang), callback_data="flow:improve_cv")])
+    pdf_label = t("btn_download_improved_pdf", lang) if is_improved else t("btn_generate_pdf", lang)
+    rows.append([InlineKeyboardButton(text=pdf_label, callback_data="render:cv")])
+    rows.append(
+        [
+            InlineKeyboardButton(text=t("btn_draft_sop", lang), callback_data="flow:sop"),
+            InlineKeyboardButton(text=t("btn_draft_rec", lang), callback_data="flow:rec"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_cv_doc_dict(bank: VerifiedFactBank, mem: UserMemory) -> dict:
+    """Build a complete, structured CV document dictionary from VerifiedFactBank."""
+    contact_parts = [
+        x
+        for x in [
+            bank.identity.city_country,
+            bank.identity.phone,
+            bank.identity.email,
+            bank.identity.github,
+            bank.identity.linkedin,
+            bank.identity.scholar,
+        ]
+        if x
+    ]
+    section_order: list[str] = []
+    section_titles: dict[str, str] = {}
+    sections: dict[str, list[str]] = {}
+
+    if bank.education:
+        section_order.append("education")
+        section_titles["education"] = "Education"
+        sections["education"] = [
+            " | ".join(
+                p
+                for p in [
+                    f"{e.degree} {e.major}".strip(),
+                    e.university,
+                    f"GPA: {e.gpa}/{e.scale}" if e.gpa else "",
+                    e.thesis_title,
+                ]
+                if p
+            )
+            for e in bank.education
+        ]
+
+    if bank.ta_experience.has_ta and bank.ta_experience.entries:
+        section_order.append("ta")
+        section_titles["ta"] = "Teaching Assistant Experience"
+        sections["ta"] = [
+            " - ".join(p for p in [e.get("course", ""), e.get("term", ""), e.get("duties", "")] if p)
+            for e in bank.ta_experience.entries
+        ]
+
+    exp_lines = [
+        " | ".join(p for p in [w.role, w.organization, f"{w.start_date}-{w.end_date}".strip("-")] if p)
+        for w in [*bank.research_experience, *bank.work_experience]
+    ]
+    if exp_lines:
+        section_order.append("experience")
+        section_titles["experience"] = "Research & Work Experience"
+        sections["experience"] = exp_lines
+
+    if bank.projects:
+        section_order.append("projects")
+        section_titles["projects"] = "Technical Projects"
+        sections["projects"] = [
+            " - ".join(p for p in [pr.title, ", ".join(pr.stack), pr.verified_outcome, pr.url] if p)
+            for pr in bank.projects
+        ]
+
+    if bank.volunteer_work.has_volunteer and bank.volunteer_work.entries:
+        section_order.append("volunteer")
+        section_titles["volunteer"] = "Volunteer & Community"
+        sections["volunteer"] = [
+            " - ".join(p for p in [v.get("org", ""), v.get("role", ""), v.get("summary", "")] if p)
+            for v in bank.volunteer_work.entries
+        ]
+
+    if bank.skills or bank.languages:
+        section_order.append("skills")
+        section_titles["skills"] = "Skills & Languages"
+        lines = []
+        if bank.skills:
+            lines.append("Technical Skills: " + ", ".join(bank.skills))
+        if bank.languages:
+            lines.append("Languages: " + ", ".join(bank.languages))
+        sections["skills"] = lines
+
+    if not section_order:
+        section_order = ["summary"]
+        section_titles = {"summary": "Profile"}
+        sections = {"summary": [f"Applicant targeting {', '.join(mem.target_degrees or ['MSc'])} at {mem.target_university or 'target university'}."]}
+
+    return {
+        "metadata": {
+            "name": bank.identity.full_name or "Applicant",
+            "contact": " | ".join(contact_parts),
+            "title": f"Curriculum Vitae - {mem.target_university or 'Academic Application'}",
+        },
+        "section_order": section_order,
+        "section_titles": section_titles,
+        "sections": sections,
+    }
+
+
+async def _send_score_card(
+    db: AsyncSession,
+    mem: UserMemory,
+    target_msg: Message,
+    edit: bool = False,
+    is_improved: bool = False,
+    changes_made: list[str] | None = None,
+) -> None:
+    bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+    uni = None
+    if mem.target_university:
+        key = make_cache_key(mem.target_country or "EU", mem.target_university, mem.target_degrees or [])
+        uni = (await db.execute(select(UniversityKnowledge).where(UniversityKnowledge.cache_key == key))).scalar_one_or_none()
+
+    prev = mem.last_alignment_score if is_improved else None
+    score = await evaluate_cv_comprehensive(bank, uni, user_id=mem.user_id, lang=mem.lang, previous_score=prev)
+    mem.last_alignment_score = float(score.total_score)
+    if score.improvement_questions:
+        mem.pending_fields = score.improvement_questions
+    update_working_state(mem, step="ready_to_render", turn_summary=f"Score={score.total_score}")
+    await db.commit()
+
+    strong_txt = "\n".join(f"  • {s}" for s in score.strong_points) or "  • -"
+    gaps_txt = "\n".join(f"  • {g}" for g in score.gaps) or "  • -"
+    card = t(
+        "score_card",
+        mem.lang,
+        score=score.total_score,
+        lexical=score.lexical_score,
+        rubric=score.rubric_score,
+        strong=strong_txt,
+        gaps=gaps_txt,
+    )
+    if changes_made:
+        imp_hdr = "✨ <b>موارد بهبودیافته در رزومه</b>" if mem.lang == "fa" else "✨ <b>What Was Improved</b>"
+        imp_lines = "\n".join(f"  • {c}" for c in changes_made[:5])
+        card += f"\n\n━━━━━━━━━━━━━━\n{imp_hdr}\n{imp_lines}"
+    if score.detailed_explanation:
+        summary_hdr = "📝 <b>خلاصه ارزیابی</b>" if mem.lang == "fa" else "📝 <b>Review Summary</b>"
+        card += f"\n\n━━━━━━━━━━━━━━\n{summary_hdr}\n{score.detailed_explanation}"
+    if score.total_score > 95:
+        card += "\n\n" + t("cv_excellent_95", mem.lang, score=score.total_score)
+
+    kb = actions_keyboard(mem.lang, show_improve=score.total_score <= 95, is_improved=is_improved)
+    if edit:
+        await target_msg.edit_text(card[:4000], reply_markup=kb)
+    else:
+        await target_msg.answer(card[:4000], reply_markup=kb)
+
+
+@dp.message(CommandStart())
+@dp.message(Command("lang"))
+async def cmd_start(message: Message) -> None:
+    await message.answer(t("welcome", "en"), reply_markup=language_keyboard())
+
+
+def degree_level_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=t("btn_deg_bsc", lang), callback_data="deg_lvl:BSc")],
+            [InlineKeyboardButton(text=t("btn_deg_msc", lang), callback_data="deg_lvl:MSc")],
+            [InlineKeyboardButton(text=t("btn_deg_phd", lang), callback_data="deg_lvl:PhD")],
+        ]
+    )
+
+
+@dp.callback_query(F.data.startswith("lang:"))
+async def cb_set_lang(callback: CallbackQuery) -> None:
+    lang = callback.data.split(":", 1)[1]
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        mem.lang = lang
+        update_working_state(mem, step="awaiting_degree_level", turn_summary=f"Selected lang={lang}")
+        await db.commit()
+
+    await callback.message.edit_text(f"{t('lang_set', lang)}\n\n{t('ask_degree_level', lang)}", reply_markup=degree_level_keyboard(lang))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("deg_lvl:"))
+async def cb_set_degree_level(callback: CallbackQuery) -> None:
+    lvl = callback.data.split(":", 1)[1]
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        mem.user_rules = [r for r in (mem.user_rules or []) if not r.startswith("target_level=")] + [f"target_level={lvl}"]
+        update_working_state(mem, step="awaiting_country", turn_summary=f"Level={lvl}")
+        await db.commit()
+        lang = mem.lang
+
+    await callback.message.edit_text(t("ask_country", lang))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("prog:"))
+async def cb_pick_program(callback: CallbackQuery) -> None:
+    await callback.answer("⏳ Please wait...", show_alert=False)
+    idx = int(callback.data.split(":", 1)[1])
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        candidates = list(mem.target_degrees or [])
+        chosen = candidates[idx] if 0 <= idx < len(candidates) else (candidates[0] if candidates else "MSc Computer Science")
+        mem.target_degrees = [chosen]
+        update_working_state(mem, step="ask_has_cv", turn_summary=f"Program={chosen}")
+        await db.commit()
+
+        await callback.message.edit_text(t("researching", lang, university=mem.target_university))
+        uni = await research_university_profile(db, mem.target_country or "EU", mem.target_university, [chosen])
+
+    lines = [f"🎓 <b>{chosen}</b>"]
+    if uni.labs:
+        lines.append(f"• <b>{len(uni.labs)}</b> " + ("آزمایشگاه و مقاله" if lang == "fa" else "labs & papers"))
+    if uni.professors:
+        lines.append(f"• <b>{len(uni.professors)}</b> " + ("استاد و پژوهشگر" if lang == "fa" else "professors"))
+
+    await callback.message.edit_text(
+        "\n".join(lines) + "\n\n" + t("ask_has_cv", lang),
+        reply_markup=has_cv_keyboard(lang),
+    )
+
+
+@dp.callback_query(F.data.startswith("cv_flow:"))
+async def cb_cv_flow(callback: CallbackQuery) -> None:
+    choice = callback.data.split(":", 1)[1]
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        if choice == "upload":
+            update_working_state(mem, step="awaiting_cv_file")
+            await db.commit()
+            await callback.message.edit_text("📄 Send your CV (PDF or DOCX)." if lang == "en" else "📄 فایل رزومه (PDF یا DOCX) را ارسال کنید.")
+        else:
+            update_working_state(mem, step="awaiting_ta")
+            await db.commit()
+            await callback.message.edit_text(t("ask_ta", lang), reply_markup=yes_no_keyboard(lang, "ta"))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("ta:"))
+async def cb_ta_branch(callback: CallbackQuery) -> None:
+    ans = callback.data.split(":", 1)[1] == "yes"
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        bank.ta_experience.has_ta = ans
+        if not ans:
+            bank.ta_experience.entries = []
+        upsert_fact_slice(mem, "ta_experience", bank.ta_experience)
+        lang = mem.lang
+        if ans:
+            update_working_state(mem, step="awaiting_ta_details", turn_summary="TA=True")
+            await db.commit()
+            await callback.message.edit_text(t("ask_ta_details", lang))
+        else:
+            update_working_state(mem, step="awaiting_volunteer", turn_summary="TA=False")
+            await db.commit()
+            await callback.message.edit_text(t("ask_volunteer", lang), reply_markup=yes_no_keyboard(lang, "vol"))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("vol:"))
+async def cb_volunteer_branch(callback: CallbackQuery) -> None:
+    ans = callback.data.split(":", 1)[1] == "yes"
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        bank.volunteer_work.has_volunteer = ans
+        if not ans:
+            bank.volunteer_work.entries = []
+        upsert_fact_slice(mem, "volunteer_work", bank.volunteer_work)
+        lang = mem.lang
+        if ans:
+            update_working_state(mem, step="awaiting_vol_details", turn_summary="Volunteer=True")
+            await db.commit()
+            await callback.message.edit_text(t("ask_volunteer_details", lang))
+        elif not (bank.education and bank.education[0].gpa) or not bank.identity.github or not bank.identity.phone:
+            update_working_state(mem, step="awaiting_gpa_links", turn_summary="Volunteer=False")
+            await db.commit()
+            await callback.message.edit_text(t("ask_gpa_links", lang), reply_markup=skip_keyboard(lang, "skip:gaps"))
+        else:
+            await _send_score_card(db, mem, callback.message, edit=True)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "skip:gaps")
+async def cb_skip_gaps(callback: CallbackQuery) -> None:
+    await callback.answer("⏳ Please wait...", show_alert=False)
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        await callback.message.edit_text("⏳ در حال ارزیابی رزومه، لطفاً صبر کنید..." if mem.lang == "fa" else "⏳ Evaluating your CV, please wait...")
+        await _send_score_card(db, mem, callback.message, edit=True)
+
+
+async def _ask_next_improve_question(db: AsyncSession, mem: UserMemory, target_msg: Message, edit: bool = False) -> None:
+    lang = mem.lang
+    qs = list(mem.pending_fields or [])
+    if qs:
+        total = 4
+        for s in reversed(mem.turn_summaries or []):
+            if s.startswith("q_total="):
+                total = int(s.split("=", 1)[1])
+                break
+        total = max(total, len(qs))
+        idx = total - len(qs) + 1
+        q = qs[0]
+        text = t("ask_improve_cv", lang, idx=idx, total=total, question=q)
+        update_working_state(mem, step="awaiting_cv_improvements")
+        await db.commit()
+        kb = improve_q_keyboard(lang)
+    else:
+        text = t("ask_improve_extra", lang)
+        update_working_state(mem, step="awaiting_cv_extra")
+        await db.commit()
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t("btn_skip", lang), callback_data="improve:done")]])
+
+    if edit:
+        await target_msg.edit_text(text, reply_markup=kb)
+    else:
+        await target_msg.answer(text, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "flow:improve_cv")
+async def cb_improve_cv(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        personalized = list(mem.pending_fields or [])[:3]
+        if not personalized:
+            personalized = (
+                [
+                    "در قوی‌ترین پروژه خود دقیقاً چه بخشی را پیاده‌سازی کردید و نتیجه چه بود؟",
+                    "موضوع پایان‌نامه یا پروژه نهایی شما و دستاورد اصلی آن چیست؟",
+                    "در دروس تخصصی مرتبط با رشته هدف، بهترین نمرات شما کدام‌ها بودند؟",
+                ]
+                if lang == "fa"
+                else [
+                    "In your strongest project, what did you personally build and what was the outcome?",
+                    "What was your thesis or capstone project and its main result?",
+                    "Which core courses relevant to your target degree did you score highest in?",
+                ]
+            )
+        generic = (
+            [
+                "آیا مقاله علمی، گزارش فنی یا پروژه متن‌باز دیگری دارید که در رزومه نباشد؟",
+                "آیا جایزه، رتبه مسابقه یا گواهینامه تخصصی مهم دیگری دارید؟",
+                "آیا کار داوطلبانه، نمره زبان جدید یا نکته دیگری هست که بخواهید به رزومه اضافه شود؟",
+            ]
+            if lang == "fa"
+            else [
+                "Do you have any other papers, technical reports, or open-source projects not in your CV?",
+                "Do you have any other awards, competition ranks, or certificates to add?",
+                "Any volunteer work, updated language score, or anything else you want to add?",
+            ]
+        )
+        mem.pending_fields = [*personalized, *generic]
+        update_working_state(mem, step="awaiting_cv_improvements", turn_summary=f"q_total={len(mem.pending_fields)}")
+        await db.commit()
+        await _ask_next_improve_question(db, mem, callback.message, edit=False)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "improve:skip")
+async def cb_improve_skip(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        qs = list(mem.pending_fields or [])
+        if qs:
+            qs.pop(0)
+            mem.pending_fields = qs
+        await _ask_next_improve_question(db, mem, callback.message, edit=True)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "improve:ai_fill")
+async def cb_improve_ai_fill(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        qs = list(mem.pending_fields or [])
+        current_q = qs[0] if qs else "CV detail"
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+
+        await callback.answer("⏳ Drafting...", show_alert=False)
+        await callback.message.edit_text("⏳ در حال نگارش پاسخ منطقی و طبیعی..." if lang == "fa" else "⏳ Drafting realistic, human-sounding answer...")
+
+        from pydantic_ai import Agent
+        from app.core.cost_control import cost_tracker
+        from app.prompts.skills.humanizer_sepia import HUMANIZER_SEPIA_RULES
+
+        try:
+            cost_tracker.check_budget(user_id)
+            agent = Agent(
+                settings.llm_default_model,
+                system_prompt=(
+                    f"Write a concise (1-2 sentence), realistic, understated, human-sounding English answer to the CV question, "
+                    f"grounded strictly in the applicant's existing CV facts. Do NOT invent metrics or publications, and follow:\n{HUMANIZER_SEPIA_RULES}"
+                ),
+            )
+            res = await agent.run(f"Question: {current_q}\nExisting CV:\n{bank.raw_cv_text[:2500]}")
+            u = res.usage()
+            cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
+            ai_ans = str(res.output).strip()
+        except Exception:
+            ai_ans = "Focused on clean implementation, reproducible evaluation, and modular architecture."
+
+        bank.raw_cv_text = f"{bank.raw_cv_text[:6500]}\n[Q]: {current_q}\n[A (AI-assisted)]: {ai_ans}"
+        mem.fact_bank = bank.model_dump()
+        if qs:
+            qs.pop(0)
+            mem.pending_fields = qs
+        await db.commit()
+        await _ask_next_improve_question(db, mem, callback.message, edit=True)
+
+
+@dp.callback_query(F.data == "improve:done")
+async def cb_improve_done(callback: CallbackQuery) -> None:
+    await callback.answer("⏳ Please wait...", show_alert=False)
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        await callback.message.edit_text("⏳ در حال بهینه‌سازی رزومه و محاسبه امتیاز جدید، لطفاً صبر کنید..." if lang == "fa" else "⏳ Optimizing CV & recalculating score, please wait...")
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        all_notes = "\n".join(line for line in bank.raw_cv_text.splitlines() if line.startswith("[Q]:") or line.startswith("[A"))
+        changes_made: list[str] = []
+        if all_notes:
+            try:
+                bank, changes_made = await apply_cv_improvements(
+                    bank, all_notes, user_id, target_uni=mem.target_university, target_degrees=mem.target_degrees, lang=lang
+                )
+                mem.fact_bank = bank.model_dump()
+            except Exception as exc:
+                logger.exception("apply_cv_improvements failed in improve:done")
+        await _send_score_card(db, mem, callback.message, edit=True, is_improved=True, changes_made=changes_made)
+
+
+def _format_sop_projects_hint(bank: VerifiedFactBank, lang: str) -> str:
+    titles = [p.title for p in (bank.projects or []) if p.title][:3]
+    titles += [r.role for r in (bank.research_experience or []) if r.role][:2]
+    if not titles:
+        return ""
+    lbl = "پروژه‌های شما:" if lang == "fa" else "Your CV projects:"
+    return f"\n\n📌 <b>{lbl}</b> " + ", ".join(titles[:4])
+
+
+async def _build_sop_uni_context(db: AsyncSession, mem: UserMemory, lang: str) -> str:
+    if not mem.target_university:
+        return "• (No target university profile cached yet)" if lang == "en" else "• (اطلاعات دانشگاه هدف هنوز ثبت نشده است)"
+    cache_key = make_cache_key(mem.target_country or "", mem.target_university, mem.target_degrees or [])
+    uk = (await db.execute(select(UniversityKnowledge).where(UniversityKnowledge.cache_key == cache_key))).scalar_one_or_none()
+    if not uk:
+        return f"• {mem.target_university} ({', '.join(mem.target_degrees or [])})"
+    lines: list[str] = []
+    if uk.courses:
+        c_lbl = "📚 <b>دروس مرتبط:</b>" if lang == "fa" else "📚 <b>Courses:</b>"
+        lines.append(f"{c_lbl} " + ", ".join(uk.courses[:5]))
+    if uk.labs or uk.priorities:
+        l_lbl = "🔬 <b>آزمایشگاه‌ها و اولویت‌ها:</b>" if lang == "fa" else "🔬 <b>Labs &amp; Priorities:</b>"
+        items = (uk.labs or [])[:3] + (uk.priorities or [])[:3]
+        lines.append(f"{l_lbl} " + ", ".join(dict.fromkeys(items)))
+    if uk.professors:
+        p_lbl = "👨‍🏫 <b>اساتید:</b>" if lang == "fa" else "👨‍🏫 <b>Professors:</b>"
+        prof_strs = []
+        for p in uk.professors[:5]:
+            if isinstance(p, dict):
+                nm = p.get("name", "")
+                tp = p.get("topic") or p.get("research") or ""
+                if nm:
+                    prof_strs.append(f"{nm} ({tp[:45]})" if tp else nm)
+            elif isinstance(p, str) and p:
+                prof_strs.append(p)
+        if prof_strs:
+            lines.append(f"{p_lbl}\n  • " + "\n  • ".join(prof_strs))
+    return "\n".join(lines) if lines else f"• {mem.target_university}"
+
+
+async def _advance_to_sop_proof(message: Message, db: AsyncSession, mem: UserMemory, lang: str, edit: bool = False) -> None:
+    bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+    update_working_state(mem, step="awaiting_sop_proof")
+    await db.commit()
+    txt = t("ask_sop_proof", lang, projects=_format_sop_projects_hint(bank, lang))
+    kb = skip_keyboard(lang, "sop:skip_proof")
+    await (message.edit_text(txt, reply_markup=kb) if edit else message.answer(txt, reply_markup=kb))
+
+
+async def _advance_to_sop_fit(message: Message, db: AsyncSession, mem: UserMemory, lang: str, edit: bool = False) -> None:
+    update_working_state(mem, step="awaiting_sop_uni_fit")
+    await db.commit()
+    uni = mem.target_university or "target university"
+    ctx_txt = await _build_sop_uni_context(db, mem, lang)
+    txt = t("ask_sop_uni_fit", lang, university=uni, context=ctx_txt)
+    kb = skip_keyboard(lang, "sop:skip_fit")
+    await (message.edit_text(txt, reply_markup=kb) if edit else message.answer(txt, reply_markup=kb))
+
+
+async def _advance_to_sop_goal(message: Message, db: AsyncSession, mem: UserMemory, lang: str, edit: bool = False) -> None:
+    update_working_state(mem, step="awaiting_sop_goal")
+    await db.commit()
+    uni = mem.target_university or "target university"
+    txt = t("ask_sop_goal", lang, university=uni)
+    kb = skip_keyboard(lang, "sop:skip_goal")
+    await (message.edit_text(txt, reply_markup=kb) if edit else message.answer(txt, reply_markup=kb))
+
+
+async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, user_id: str, lang: str) -> None:
+    bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+    status_msg = await message.answer(
+        "✍️ Drafting humanized SOP... (this may take a few seconds; check logs if it stalls)"
+        if lang == "en"
+        else "✍️ در حال نگارش SOP استاندارد... (ممکن است چند ثانیه طول بکشد؛ در صورت خطا لاگ‌ها را بررسی کنید)"
+    )
+    ctx = build_prompt_context(
+        mem,
+        [
+            "identity",
+            "education",
+            "ta_experience",
+            "research_experience",
+            "work_experience",
+            "projects",
+            "publications",
+            "awards",
+            "skills",
+            "sop_inputs",
+        ],
+    )
+    if mem.target_university:
+        cache_key = make_cache_key(mem.target_country or "", mem.target_university, mem.target_degrees or [])
+        uk = (await db.execute(select(UniversityKnowledge).where(UniversityKnowledge.cache_key == cache_key))).scalar_one_or_none()
+        if uk:
+            ctx += f"\nTARGET_UNIVERSITY_CONTEXT:\n{json.dumps({'courses': (uk.courses or [])[:10], 'labs': (uk.labs or [])[:8], 'professors': (uk.professors or [])[:8], 'priorities': (uk.priorities or [])[:8]}, ensure_ascii=False)}"
+    meta = {
+        "name": bank.identity.full_name or "Applicant",
+        "contact": " | ".join(x for x in [bank.identity.city_country, bank.identity.email, bank.identity.github] if x),
+        "title": f"Statement of Purpose - {mem.target_university or 'Target Program'}",
+    }
+    try:
+        doc_dict, plain, stats = await generate_sop_document(ctx, meta, user_id=user_id)
+        upsert_fact_slice(mem, "sop_themes_summary", plain[:300])
+        update_working_state(mem, step="ready_to_render", turn_summary="Drafted SOP")
+        await db.commit()
+        applicant_slug = slugify(bank.identity.full_name or user_id) or user_id
+        out_pdf = settings.outputs_dir / f"SOP_{applicant_slug}.pdf"
+        render_document_pdf(doc_dict, out_pdf)
+        ready_msg = (
+            f"✅ Statement of Purpose ready ({stats['total_words']} words)."
+            if lang == "en"
+            else f"✅ انگیزه‌نامه (SOP) آماده شد ({stats['total_words']} کلمه)."
+        )
+        await status_msg.edit_text(ready_msg)
+        await message.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
+    except BudgetExceededError as exc:
+        await status_msg.edit_text(str(exc))
+    except Exception as exc:
+        logger.exception("SOP generation failed")
+        await status_msg.edit_text(f"⚠️ SOP draft failed: {exc}")
+
+
+@dp.callback_query(F.data == "flow:sop")
+async def cb_start_sop(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        update_working_state(mem, step="awaiting_sop_question")
+        await db.commit()
+        lang = mem.lang
+        txt = t("ask_sop_question", lang, projects=_format_sop_projects_hint(bank, lang))
+    await callback.message.answer(txt, reply_markup=skip_keyboard(lang, "sop:skip_question"))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "sop:skip_question")
+async def cb_sop_skip_question(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    await callback.answer()
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        await _advance_to_sop_proof(callback.message, db, mem, mem.lang, edit=True)
+
+
+@dp.callback_query(F.data == "sop:skip_proof")
+async def cb_sop_skip_proof(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    await callback.answer()
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        await _advance_to_sop_fit(callback.message, db, mem, mem.lang, edit=True)
+
+
+@dp.callback_query(F.data == "sop:skip_fit")
+async def cb_sop_skip_fit(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    await callback.answer()
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        await _advance_to_sop_goal(callback.message, db, mem, mem.lang, edit=True)
+
+
+@dp.callback_query(F.data == "sop:skip_goal")
+async def cb_sop_skip_goal(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    await callback.answer()
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        await _finalize_sop(callback.message, mem, db, user_id, mem.lang)
+
+
+def _extract_clean_uni(raw_uni: str) -> str:
+    """Extract clean university name from combined 'Degree · University' strings."""
+    for part in re.split(r"[·|]", raw_uni):
+        if any(k in part.lower() for k in ("university", "institute", "college", "دانشگاه")):
+            return part.strip()
+    return raw_uni.strip()
+
+
+def duration_format_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=t("btn_dur_years", lang), callback_data="rec_dur:years")],
+            [InlineKeyboardButton(text=t("btn_dur_dates", lang), callback_data="rec_dur:dates")],
+        ]
+    )
+
+
+@dp.callback_query(F.data == "flow:rec")
+async def cb_start_rec(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        raw_uni = bank.education[0].university if bank.education else ""
+        home_uni = _extract_clean_uni(raw_uni) if raw_uni else ""
+        if home_uni and bank.education:
+            bank.education[0].university = home_uni
+            upsert_fact_slice(mem, "education", bank.education)
+        update_working_state(mem, step="awaiting_rec_uni")
+        await db.commit()
+        lang = mem.lang
+
+    if home_uni:
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=f"🏛️ {home_uni[:50]}", callback_data="rec:use_cv_uni")]]
+        )
+        await callback.message.answer(t("ask_rec_uni_cv", lang, uni=home_uni), reply_markup=kb)
+    else:
+        await callback.message.answer(t("ask_rec_uni", lang))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "rec:use_cv_uni")
+async def cb_rec_use_cv_uni(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        home_uni = _extract_clean_uni(bank.education[0].university) if bank.education else "Home University"
+        bank.rec_inputs.department = home_uni
+        upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+        update_working_state(mem, step="awaiting_rec_prof")
+        await db.commit()
+        lang = mem.lang
+    await callback.message.edit_text(t("ask_rec_prof", lang))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("rec_uni_pick:"))
+async def cb_rec_uni_pick(callback: CallbackQuery) -> None:
+    idx = int(callback.data.split(":", 1)[1])
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        candidates = list(mem.pending_fields or [])
+        chosen = candidates[idx] if 0 <= idx < len(candidates) else (candidates[0] if candidates else "Home University")
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        bank.rec_inputs.department = chosen
+        upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+        update_working_state(mem, step="awaiting_rec_prof", pending_fields=[])
+        await db.commit()
+    await callback.message.edit_text(t("ask_rec_prof", lang))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("rec_prof_pick:"))
+async def cb_rec_prof_pick(callback: CallbackQuery) -> None:
+    idx = int(callback.data.split(":", 1)[1])
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        candidates = list(mem.pending_fields or [])
+        chosen = candidates[idx] if 0 <= idx < len(candidates) else ""
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        if chosen and chosen != "__keep__":
+            try:
+                cand = json.loads(chosen)
+                if cand.get("full_name_en"):
+                    bank.rec_inputs.professor_name = cand["full_name_en"]
+                rank_dept = ", ".join(p for p in [cand.get("academic_rank_en", ""), cand.get("department_en", "")] if p)
+                if rank_dept:
+                    bank.rec_inputs.professor_title = rank_dept
+                if cand.get("email"):
+                    bank.rec_inputs.professor_email = cand["email"]
+            except Exception:
+                bank.rec_inputs.professor_title = chosen
+            upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+        update_working_state(mem, step="awaiting_rec_duration_format", pending_fields=[])
+        await db.commit()
+    await callback.message.edit_text(t("ask_rec_duration_format", lang), reply_markup=duration_format_keyboard(lang))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("rec_dur:"))
+async def cb_rec_dur_format(callback: CallbackQuery) -> None:
+    fmt = callback.data.split(":", 1)[1]
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        update_working_state(mem, step="awaiting_rec_years")
+        await db.commit()
+    prompt_key = "ask_rec_dates" if fmt == "dates" else "ask_rec_years"
+    await callback.message.edit_text(t(prompt_key, lang))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "rec:skip_courses")
+async def cb_rec_skip_courses(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        update_working_state(mem, step="awaiting_rec_activities")
+        await db.commit()
+        lang = mem.lang
+    await callback.message.edit_text(t("ask_rec_activities", lang))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "rec:find_email")
+async def cb_rec_find_email(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    await callback.answer()
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        found_email = (bank.rec_inputs.professor_email or "").strip()
+        if not found_email:
+            await callback.message.edit_text(
+                "🔍 Searching for the professor's official university email..."
+                if lang == "en"
+                else "🔍 در حال جست‌وجوی ایمیل شخصی استاد در دامنه دانشگاه..."
+            )
+            home_uni = bank.rec_inputs.department or (bank.education[0].university if bank.education else "")
+            uni_domain = ""
+            if home_uni:
+                hdr = await fetch_and_verify_university_header(home_uni, slugify(home_uni), user_id=user_id)
+                uni_domain = hdr.official_domain or ""
+            found_email = await find_professor_email(
+                bank.rec_inputs.professor_name,
+                home_uni,
+                uni_domain=uni_domain,
+                user_id=user_id,
+            )
+            if found_email:
+                bank.rec_inputs.professor_email = found_email
+                upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+                await db.commit()
+
+        if found_email:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text=f"✅ {found_email}", callback_data="rec:confirm_email")],
+                    [InlineKeyboardButton(text=t("btn_skip", lang), callback_data="rec:skip_email")],
+                ]
+            )
+            msg_txt = (
+                f"📧 Found candidate email: <code>{found_email}</code>\nTap to confirm it, type the correct professor email, or tap Skip:"
+                if lang == "en"
+                else f"📧 این ایمیل پیدا شد: <code>{found_email}</code>\nاگر درست است تایید کنید، یا ایمیل صحیح استاد را بنویسید، یا رد شوید:"
+            )
+            await callback.message.edit_text(msg_txt, reply_markup=kb)
+            return
+
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t("btn_skip", lang), callback_data="rec:skip_email")]])
+        await callback.message.edit_text(
+            "⚠️ Could not verify the professor's personal email online. Please type the professor's email or tap Skip:"
+            if lang == "en"
+            else "⚠️ ایمیل شخصی استاد پیدا نشد. لطفاً ایمیل صحیح استاد را بنویسید یا رد شوید:",
+            reply_markup=kb,
+        )
+
+
+@dp.callback_query(F.data == "rec:confirm_email")
+async def cb_rec_confirm_email(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    await callback.answer()
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        await _finalize_recommendation(callback.message, mem, db, user_id, mem.lang)
+
+
+@dp.callback_query(F.data == "rec:skip_email")
+async def cb_rec_skip_email(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    await callback.answer()
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        bank.rec_inputs.professor_email = ""
+        upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+        await db.commit()
+        await _finalize_recommendation(callback.message, mem, db, user_id, lang)
+
+
+async def _finalize_recommendation(
+    message: Message,
+    mem: UserMemory,
+    db: AsyncSession,
+    user_id: str,
+    lang: str,
+) -> None:
+    bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+    status_msg = await message.answer(
+        "📨 Fetching home university letterhead & drafting letter... (this may take a few seconds; check logs if it stalls)"
+        if lang == "en"
+        else "📨 در حال دریافت سربرگ دانشگاه مبدا و نگارش توصیه‌نامه... (ممکن است چند ثانیه طول بکشد؛ در صورت خطا لاگ‌ها را بررسی کنید)"
+    )
+    home_uni = bank.rec_inputs.department or (bank.education[0].university if bank.education else "")
+    home_logo: str | None = None
+    uni_name = home_uni
+    uni_location = ""
+    uni_domain = ""
+    uni_address = ""
+    uni_postal_code = ""
+    uni_phone = ""
+    if home_uni:
+        header = await fetch_and_verify_university_header(home_uni, slugify(home_uni), user_id=user_id)
+        if header.logo_verified and header.logo_path:
+            home_logo = header.logo_path
+        uni_name = header.official_name or home_uni
+        uni_location = ", ".join(p for p in [header.city, header.country] if p)
+        uni_domain = header.official_domain or ""
+        uni_address = header.address or ""
+        uni_postal_code = header.postal_code or ""
+        uni_phone = header.phone or ""
+    letterhead = " | ".join(p for p in [uni_name, uni_location, uni_domain] if p) or home_uni
+
+    ctx = build_prompt_context(
+        mem,
+        [
+            "identity",
+            "education",
+            "ta_experience",
+            "research_experience",
+            "work_experience",
+            "projects",
+            "publications",
+            "awards",
+            "skills",
+            "rec_inputs",
+            "sop_themes_summary",
+        ],
+    )
+    if mem.target_university:
+        cache_key = make_cache_key(mem.target_country or "", mem.target_university, mem.target_degrees or [])
+        uk = (await db.execute(select(UniversityKnowledge).where(UniversityKnowledge.cache_key == cache_key))).scalar_one_or_none()
+        if uk:
+            target_priorities = {
+                "target_program": ", ".join(mem.target_degrees or []),
+                "courses_and_topics_valued": (uk.courses or [])[:12],
+                "labs_and_priorities": ((uk.labs or [])[:5] + (uk.priorities or [])[:8]),
+            }
+            ctx += f"\nTARGET_PROGRAM_PRIORITIES:\n{json.dumps(target_priorities, ensure_ascii=False)}"
+    meta = {
+        "letterhead": letterhead,
+        "uni_name": uni_name,
+        "uni_location": uni_location,
+        "uni_domain": uni_domain,
+        "uni_address": uni_address,
+        "uni_postal_code": uni_postal_code,
+        "uni_phone": uni_phone,
+        "name": bank.rec_inputs.professor_name or "Faculty Referee",
+        "contact": bank.rec_inputs.professor_title or uni_name,
+        "prof_email": bank.rec_inputs.professor_email or "",
+        "title": f"Letter of Recommendation for {bank.identity.full_name or 'Applicant'}",
+    }
+    try:
+        doc_dict, _, stats = await generate_recommendation_document(ctx, meta, user_id=user_id)
+        update_working_state(mem, step="ready_to_render", turn_summary="Drafted Recommendation")
+        await db.commit()
+        applicant_slug = slugify(bank.identity.full_name or user_id) or user_id
+        out_docx = settings.outputs_dir / f"Recommendation_Letter_{applicant_slug}.docx"
+        render_recommendation_docx(doc_dict, out_docx, logo_path=home_logo)
+        ready_msg = (
+            f"✅ Recommendation letter ready ({stats['total_words']} words).\n"
+            "Send this editable Word (.docx) file to your professor to review and sign."
+            if lang == "en"
+            else f"✅ توصیه‌نامه آماده شد ({stats['total_words']} کلمه).\n"
+            "این فایل قابل ویرایش Word (.docx) را برای بررسی و امضا برای استاد خود ارسال کنید."
+        )
+        await status_msg.edit_text(ready_msg)
+        await message.answer_document(BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name))
+    except BudgetExceededError as exc:
+        await status_msg.edit_text(str(exc))
+    except Exception as exc:
+        logger.exception("Recommendation generation failed")
+        await status_msg.edit_text(f"⚠️ Recommendation draft failed: {exc}")
+
+
+@dp.callback_query(F.data == "render:cv")
+async def cb_render_cv(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    if user_id in _RENDERING_USERS:
+        await callback.answer("⏳ Still generating your PDF...", show_alert=False)
+        return
+
+    _RENDERING_USERS.add(user_id)
+    try:
+        async with async_session_factory() as db:
+            mem = await get_or_create_memory(db, user_id)
+            lang = mem.lang
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+
+        await callback.answer(t("rendering_wait", lang), show_alert=False)
+        wait_msg = await callback.message.answer(t("rendering_wait", lang))
+
+        full_cv = await generate_structured_cv_layout(
+            bank,
+            user_id=user_id,
+            target_uni=mem.target_university,
+            target_degrees=mem.target_degrees,
+        )
+        out_pdf: Path = settings.outputs_dir / f"{user_id}_cv.pdf"
+        render_academic_cv_pdf(full_cv.model_dump(), out_pdf)
+        await wait_msg.delete()
+        await callback.message.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
+    finally:
+        _RENDERING_USERS.discard(user_id)
+
+
+@dp.message(F.document)
+async def handle_cv_upload(message: Message, bot: Bot) -> None:
+    user_id = str(message.from_user.id)
+    tg_file = await bot.get_file(message.document.file_id)
+    file_io = await bot.download_file(tg_file.file_path)
+    raw = file_io.read()
+    bank, gaps = parse_cv_deterministic(raw, message.document.file_name or "cv.pdf")
+
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        mem.fact_bank = bank.model_dump()
+        update_working_state(mem, step="ready_to_render", pending_fields=gaps)
+        await db.commit()
+        lang = mem.lang
+
+        contact_str = ", ".join(x for x in [bank.identity.email, bank.identity.phone, bank.identity.github] if x) or "-"
+        summary = t(
+            "cv_parsed_summary",
+            lang,
+            name=bank.identity.full_name or "-",
+            contact=contact_str,
+            projects=len(bank.projects),
+            skills=len(bank.skills),
+        )
+        status_msg = await message.answer(
+            summary + "\n\n" + ("🔍 Evaluating your CV against target university metrics..." if lang == "en" else "🔍 در حال ارزیابی رزومه شما بر اساس معیارهای دانشگاه هدف...")
+        )
+        await _send_score_card(db, mem, status_msg, edit=True)
+
+
+@dp.message(F.text)
+async def handle_text_step(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    text = (message.text or "").strip()
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        step = mem.current_step
+
+        val = await validate_step_answer(step, text, lang=lang)
+        if not val.is_valid:
+            await message.answer(f"⚠️ {val.feedback}")
+            return
+
+        if step == "awaiting_country":
+            country_en = _normalize_country(val.cleaned_value)
+            mem.target_country = country_en
+            update_working_state(mem, step="awaiting_university", turn_summary=f"Country={country_en}")
+            await db.commit()
+            await message.answer(t("ask_university", lang, country=val.cleaned_value))
+            return
+
+        if step == "awaiting_university":
+            mem.target_university = val.cleaned_value
+            update_working_state(mem, step="awaiting_degrees", turn_summary=f"Uni={val.cleaned_value}")
+            await db.commit()
+            await message.answer(t("ask_degrees", lang))
+            return
+
+        if step == "awaiting_degrees":
+            status_msg = await message.answer(t("searching_programs", lang, university=mem.target_university, pref=val.cleaned_value))
+            deg_lvl = next((r.split("=", 1)[1] for r in (mem.user_rules or []) if r.startswith("target_level=")), "MSc")
+            programs = await discover_relevant_programmes(
+                university=mem.target_university,
+                country=mem.target_country or "EU",
+                user_preference=val.cleaned_value,
+                user_id=user_id,
+                degree_level=deg_lvl,
+                max_programs=10,
+            )
+            if not programs:
+                programs = ["MSc Computer Science", "MSc Artificial Intelligence", "MSc Data Science"]
+
+            mem.target_degrees = programs
+            update_working_state(mem, step="awaiting_program_choice", turn_summary=f"Found {len(programs)} programs")
+            await db.commit()
+
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text=f"🎓 {prog}", callback_data=f"prog:{i}")] for i, prog in enumerate(programs)]
+            )
+            await status_msg.edit_text(t("pick_program", lang, university=mem.target_university), reply_markup=kb)
+            return
+
+        if step == "awaiting_ta_details":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            if val.is_negative_skip:
+                bank.ta_experience.has_ta = False
+                bank.ta_experience.entries = []
+            else:
+                wait = await message.answer("⏳ لطفاً کمی صبر کنید..." if lang == "fa" else "⏳ Please wait...")
+                bank.ta_experience.has_ta = True
+                tr = await translate_ta_to_english(val.cleaned_value, user_id)
+                bank.ta_experience.entries.append(tr.model_dump())
+                await wait.delete()
+            upsert_fact_slice(mem, "ta_experience", bank.ta_experience)
+            update_working_state(mem, step="awaiting_volunteer", turn_summary=f"TA={bank.ta_experience.has_ta}")
+            await db.commit()
+            await message.answer(t("ask_volunteer", lang), reply_markup=yes_no_keyboard(lang, "vol"))
+            return
+
+        if step == "awaiting_vol_details":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            if val.is_negative_skip:
+                bank.volunteer_work.has_volunteer = False
+                bank.volunteer_work.entries = []
+            else:
+                wait = await message.answer("⏳ لطفاً کمی صبر کنید..." if lang == "fa" else "⏳ Please wait...")
+                bank.volunteer_work.has_volunteer = True
+                tr_v = await translate_volunteer_to_english(val.cleaned_value, user_id)
+                bank.volunteer_work.entries.append(tr_v.model_dump())
+                await wait.delete()
+            upsert_fact_slice(mem, "volunteer_work", bank.volunteer_work)
+            if not (bank.education and bank.education[0].gpa) or not bank.identity.github or not bank.identity.phone:
+                update_working_state(mem, step="awaiting_gpa_links", turn_summary=f"Vol={bank.volunteer_work.has_volunteer}")
+                await db.commit()
+                await message.answer(t("ask_gpa_links", lang), reply_markup=skip_keyboard(lang, "skip:gaps"))
+            else:
+                wait = await message.answer("⏳ لطفاً کمی صبر کنید..." if lang == "fa" else "⏳ Please wait...")
+                await _send_score_card(db, mem, wait, edit=True)
+            return
+
+        if step == "awaiting_gpa_links":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            if not val.is_negative_skip:
+                norm = val.cleaned_value.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+                gpa_m = re.search(r"(\d{1,2}(?:\.\d{1,2})?)\s*(?:/|از|out of)\s*(\d{1,2}(?:\.\d+)?)", norm, re.IGNORECASE)
+                if gpa_m:
+                    if not bank.education:
+                        bank.education.append(EducationEntry())
+                    bank.education[0].gpa = gpa_m.group(1)
+                    bank.education[0].scale = gpa_m.group(2)
+                    upsert_fact_slice(mem, "education", bank.education)
+                phone_m = re.search(r"\+?\d[\d\s\-()]{7,16}\d", norm)
+                if phone_m:
+                    bank.identity.phone = phone_m.group(0).strip()
+                if "تهران" in val.cleaned_value:
+                    bank.identity.city_country = "Tehran, Iran"
+                for u in re.findall(r"(?:https?://)?(?:github\.com|linkedin\.com|scholar\.google\.com)/\S+", norm, re.IGNORECASE):
+                    full_u = u if u.startswith("http") else f"https://{u}"
+                    if "github.com" in full_u.lower():
+                        bank.identity.github = full_u
+                    elif "linkedin.com" in full_u.lower():
+                        bank.identity.linkedin = full_u
+                    elif "scholar.google" in full_u.lower():
+                        bank.identity.scholar = full_u
+                upsert_fact_slice(mem, "identity", bank.identity)
+            await _send_score_card(db, mem, message, edit=False)
+            return
+
+        if step in {"awaiting_cv_improvements", "awaiting_cv_extra"}:
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            qs = list(mem.pending_fields or [])
+            current_q = qs[0] if qs else "Additional info"
+
+            if not val.is_negative_skip:
+                bank.raw_cv_text = f"{bank.raw_cv_text[:6500]}\n[Q]: {current_q}\n[A]: {val.cleaned_value}"
+                mem.fact_bank = bank.model_dump()
+
+            if step == "awaiting_cv_extra":
+                wait = await message.answer("⏳ در حال بهینه‌سازی رزومه و محاسبه امتیاز جدید، لطفاً صبر کنید..." if lang == "fa" else "⏳ Optimizing CV & recalculating score, please wait...")
+                all_notes = "\n".join(line for line in bank.raw_cv_text.splitlines() if line.startswith("[Q]:") or line.startswith("[A]:"))
+                bank, changes_made = await apply_cv_improvements(
+                    bank,
+                    all_notes or val.cleaned_value,
+                    user_id,
+                    target_uni=mem.target_university,
+                    target_degrees=mem.target_degrees,
+                    lang=lang,
+                )
+                mem.fact_bank = bank.model_dump()
+                await db.commit()
+                await _send_score_card(db, mem, wait, edit=True, is_improved=True, changes_made=changes_made)
+                return
+
+            if qs:
+                qs.pop(0)
+                mem.pending_fields = qs
+            await db.commit()
+            await _ask_next_improve_question(db, mem, message, edit=False)
+            return
+
+        if step in {"awaiting_sop_question", "awaiting_sop_input"}:
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            if not val.is_negative_skip:
+                bank.sop_inputs.core_question = val.cleaned_value
+                upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+            await _advance_to_sop_proof(message, db, mem, lang, edit=False)
+            return
+
+        if step == "awaiting_sop_proof":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            if not val.is_negative_skip:
+                bank.sop_inputs.strongest_proof_titles = [val.cleaned_value]
+                upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+            await _advance_to_sop_fit(message, db, mem, lang, edit=False)
+            return
+
+        if step == "awaiting_sop_uni_fit":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            if not val.is_negative_skip:
+                bank.sop_inputs.selected_courses_labs = [val.cleaned_value]
+                upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+            await _advance_to_sop_goal(message, db, mem, lang, edit=False)
+            return
+
+        if step == "awaiting_sop_goal":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            if not val.is_negative_skip:
+                bank.sop_inputs.post_grad_goal = val.cleaned_value
+                upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+                await db.commit()
+            await _finalize_sop(message, mem, db, user_id, lang)
+            return
+
+        if step == "awaiting_rec_uni":
+            status_msg = await message.answer("🔍 Searching university..." if lang == "en" else "🔍 در حال جست‌وجوی دانشگاه...")
+            import httpx
+
+            matches: list[str] = []
+            try:
+                async with httpx.AsyncClient(timeout=8.0) as client:
+                    r = await client.get("https://api.openalex.org/institutions", params={"search": val.cleaned_value, "per-page": 3})
+                    if r.status_code == 200:
+                        matches = [inst.get("display_name", "") for inst in r.json().get("results", []) if inst.get("display_name")][:3]
+            except Exception:
+                pass
+
+            if len(matches) >= 2:
+                mem.pending_fields = matches
+                update_working_state(mem, step="awaiting_rec_uni_pick")
+                await db.commit()
+                kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text=f"🏛️ {m[:50]}", callback_data=f"rec_uni_pick:{i}")] for i, m in enumerate(matches)]
+                )
+                await status_msg.edit_text("Select the matching university:" if lang == "en" else "دانشگاه دقیق را انتخاب کنید:", reply_markup=kb)
+                return
+
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            bank.rec_inputs.department = matches[0] if matches else val.cleaned_value
+            upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+            update_working_state(mem, step="awaiting_rec_prof")
+            await db.commit()
+            await status_msg.edit_text(t("ask_rec_prof", lang))
+            return
+
+        if step == "awaiting_rec_prof":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            bank.rec_inputs.professor_name = val.cleaned_value
+            upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+            await db.commit()
+
+            status_msg = await message.answer("🔍 Searching for professor..." if lang == "en" else "🔍 در حال جست‌وجوی مشخصات و مرتبه علمی استاد...")
+            uni_q = bank.rec_inputs.department or ""
+            uni_dom = ""
+            if uni_q:
+                hdr = await fetch_and_verify_university_header(uni_q, slugify(uni_q), user_id=user_id)
+                uni_dom = hdr.official_domain or ""
+            cands = await lookup_professor_candidates(val.cleaned_value, uni_q, uni_domain=uni_dom, user_id=user_id)
+            if cands:
+                mem.pending_fields = [c.model_dump_json() for c in cands]
+                update_working_state(mem, step="awaiting_rec_prof_pick")
+                await db.commit()
+                rows = []
+                for i, c in enumerate(cands):
+                    desc = " — ".join(p for p in [c.full_name_en, c.academic_rank_en or c.department_en] if p)
+                    rows.append([InlineKeyboardButton(text=f"✅ {desc[:54]}", callback_data=f"rec_prof_pick:{i}")])
+                keep_lbl = f"✏️ فقط نام تایپ‌شده: {val.cleaned_value[:28]}" if lang == "fa" else f"✏️ Keep typed name only: {val.cleaned_value[:25]}"
+                rows.append([InlineKeyboardButton(text=keep_lbl, callback_data="rec_prof_pick:99")])
+                await status_msg.edit_text(
+                    "Confirm the matching professor profile:" if lang == "en" else "پروفایل دقیق و مرتبه علمی استاد را تایید کنید:",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                )
+                return
+
+            update_working_state(mem, step="awaiting_rec_duration_format")
+            await db.commit()
+            await status_msg.edit_text(t("ask_rec_duration_format", lang), reply_markup=duration_format_keyboard(lang))
+            return
+
+        if step == "awaiting_rec_years":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            bank.rec_inputs.years_known = val.cleaned_value
+            upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+            update_working_state(mem, step="awaiting_rec_courses")
+            await db.commit()
+            await message.answer(t("ask_rec_courses", lang), reply_markup=skip_keyboard(lang, "rec:skip_courses"))
+            return
+
+        if step == "awaiting_rec_courses":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            if not val.is_negative_skip:
+                bank.rec_inputs.courses_taught = [val.cleaned_value]
+            upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+            update_working_state(mem, step="awaiting_rec_activities")
+            await db.commit()
+            await message.answer(t("ask_rec_activities", lang))
+            return
+
+        if step == "awaiting_rec_activities":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            bank.rec_inputs.research_or_ta_activities = val.cleaned_value
+            upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+            update_working_state(mem, step="awaiting_rec_email")
+            await db.commit()
+            await message.answer(t("ask_rec_email", lang), reply_markup=rec_email_keyboard(lang))
+            return
+
+        if step == "awaiting_rec_email":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            bank.rec_inputs.professor_email = "" if val.is_negative_skip else val.cleaned_value
+            upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+            await db.commit()
+            await _finalize_recommendation(message, mem, db, user_id, lang)
+            return
+
+    await message.answer(t("welcome", "en"), reply_markup=language_keyboard())
+
+
+async def main() -> None:
+    if not settings.telegram_bot_token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured.")
+    await init_db()
+    bot = Bot(token=settings.telegram_bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

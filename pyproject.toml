@@ -1,0 +1,45 @@
+[project]
+name = "apply-ai"
+version = "0.1.0"
+description = "PydanticAI Academic Application Assistant (CV, SOP, Recommendation Letters) with Humanizer/Sepia, zero-LLM parsing, and ligature-safe PDFs"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic-ai-slim[openai,google,duckduckgo]>=0.1.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "python-multipart>=0.0.12",
+    "aiogram>=3.13.0",
+    "sqlalchemy[asyncio]>=2.0.35",
+    "aiosqlite>=0.20.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.5.0",
+    "pymupdf>=1.24.10",
+    "pdfplumber>=0.11.4",
+    "python-docx>=1.1.2",
+    "reportlab>=4.2.5",
+    "pypdf>=5.0.0",
+    "rapidfuzz>=3.10.0",
+    "httpx>=0.27.2",
+    "ddgs>=7.0.0",
+    "pillow>=10.4.0",
+    "cachetools>=5.5.0",
+]
+
+[project.optional-dependencies]
+observability = ["arize-phoenix-otel>=0.8.0", "openinference-instrumentation-pydantic-ai>=0.1.0"]
+scraping = ["crawl4ai>=0.4.0", "webserp>=0.1.0"]
+templates = ["rendercv>=2.0"]
+queue = ["arq>=0.26.1"]
+dev = ["pytest>=8.3.0", "pytest-asyncio>=0.24.0", "pytest-cov>=5.0.0"]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
