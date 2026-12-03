@@ -10,7 +10,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BufferedInputFile, CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -278,10 +278,131 @@ async def _send_score_card(
         await target_msg.answer(card[:4000], reply_markup=kb)
 
 
+def _user_has_cv(bank: VerifiedFactBank) -> bool:
+    return bool(
+        bank.education
+        or bank.projects
+        or bank.work_experience
+        or bank.research_experience
+        or (bank.raw_cv_text or "").strip()
+    )
+
+
+def main_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
+    if lang == "fa":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🚀 تنظیم هدف (دانشگاه و رشته)", callback_data="flow:setup")],
+                [InlineKeyboardButton(text="📄 ساخت یا آپلود رزومه جدید", callback_data="flow:new_cv")],
+                [
+                    InlineKeyboardButton(text="✍️ نگارش SOP جدید", callback_data="flow:sop"),
+                    InlineKeyboardButton(text="📨 نگارش توصیه‌نامه جدید", callback_data="flow:rec"),
+                ],
+                [InlineKeyboardButton(text="🌐 تغییر زبان (EN / FA)", callback_data="flow:lang")],
+            ]
+        )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🚀 Target Setup (University & Programme)", callback_data="flow:setup")],
+            [InlineKeyboardButton(text="📄 New / Update CV", callback_data="flow:new_cv")],
+            [
+                InlineKeyboardButton(text="✍️ New SOP", callback_data="flow:sop"),
+                InlineKeyboardButton(text="📨 New Recommendation", callback_data="flow:rec"),
+            ],
+            [InlineKeyboardButton(text="🌐 Switch Language (EN / FA)", callback_data="flow:lang")],
+        ]
+    )
+
+
+def _menu_text(lang: str, has_cv: bool) -> str:
+    if lang == "fa":
+        note = "✅ رزومه شما ثبت شده است." if has_cv else "ℹ️ توجه: برای نگارش <b>SOP</b> یا <b>توصیه‌نامه</b> ابتدا باید رزومه خود را آپلود کنید یا بسازید."
+        return f"🏠 <b>منوی اصلی ApplyAI</b>\n{note}\n\nاز دکمه‌های زیر یا دستورات <code>/new_cv</code>، <code>/new_sop</code> و <code>/new_rec</code> استفاده کنید:"
+    note = "✅ Your CV is loaded." if has_cv else "ℹ️ Note: To draft an <b>SOP</b> or <b>Recommendation Letter</b>, please upload or build your CV first."
+    return f"🏠 <b>ApplyAI Main Menu</b>\n{note}\n\nChoose an action below or use <code>/new_cv</code>, <code>/new_sop</code>, <code>/new_rec</code>:"
+
+
 @dp.message(CommandStart())
-@dp.message(Command("lang"))
+@dp.message(Command("menu"))
 async def cmd_start(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        has_cv = _user_has_cv(bank)
+        returning = has_cv or bool(mem.target_university) or mem.current_step != "start"
+        lang = mem.lang
+    if returning:
+        await message.answer(_menu_text(lang, has_cv), reply_markup=main_menu_keyboard(lang))
+    else:
+        await message.answer(t("welcome", "en"), reply_markup=language_keyboard())
+
+
+@dp.message(Command("lang"))
+async def cmd_lang(message: Message) -> None:
     await message.answer(t("welcome", "en"), reply_markup=language_keyboard())
+
+
+@dp.message(Command("new_cv"))
+async def cmd_new_cv(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        update_working_state(mem, step="ask_has_cv")
+        await db.commit()
+        lang = mem.lang
+    await message.answer(t("ask_has_cv", lang), reply_markup=has_cv_keyboard(lang))
+
+
+@dp.message(Command("new_sop"))
+async def cmd_new_sop(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        lang = mem.lang
+        if not _user_has_cv(bank):
+            update_working_state(mem, step="ask_has_cv")
+            await db.commit()
+            msg = (
+                "📄 برای نگارش <b>انگیزه‌نامه (SOP)</b> ابتدا به رزومه شما نیاز داریم! لطفاً رزومه را آپلود کنید یا از صفر بسازید:"
+                if lang == "fa"
+                else "📄 To draft a <b>Statement of Purpose (SOP)</b>, we need your CV first! Please upload your CV or build one from scratch:"
+            )
+            await message.answer(msg, reply_markup=has_cv_keyboard(lang))
+            return
+        update_working_state(mem, step="awaiting_sop_question")
+        await db.commit()
+        txt = t("ask_sop_question", lang, projects=_format_sop_projects_hint(bank, lang))
+    await message.answer(txt, reply_markup=sop_step_keyboard(lang, "question"))
+
+
+@dp.message(Command("new_rec"))
+async def cmd_new_rec(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        lang = mem.lang
+        if not _user_has_cv(bank):
+            update_working_state(mem, step="ask_has_cv")
+            await db.commit()
+            msg = (
+                "📄 برای نگارش <b>توصیه‌نامه</b> ابتدا به رزومه شما نیاز داریم! لطفاً رزومه را آپلود کنید یا از صفر بسازید:"
+                if lang == "fa"
+                else "📄 To draft a <b>Recommendation Letter</b>, we need your CV first! Please upload your CV or build one from scratch:"
+            )
+            await message.answer(msg, reply_markup=has_cv_keyboard(lang))
+            return
+        raw_uni = bank.education[0].university if bank.education else ""
+        home_uni = _extract_clean_uni(raw_uni) if raw_uni else ""
+        update_working_state(mem, step="awaiting_rec_uni")
+        await db.commit()
+    if home_uni:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"🏛️ {home_uni[:50]}", callback_data="rec:use_cv_uni")]])
+        await message.answer(t("ask_rec_uni_cv", lang, uni=html.escape(home_uni)), reply_markup=kb)
+    else:
+        await message.answer(t("ask_rec_uni", lang))
 
 
 def degree_level_keyboard(lang: str) -> InlineKeyboardMarkup:
@@ -302,10 +423,42 @@ async def cb_set_lang(callback: CallbackQuery) -> None:
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
         mem.lang = lang
-        update_working_state(mem, step="awaiting_degree_level", turn_summary=f"Selected lang={lang}")
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        has_cv = _user_has_cv(bank)
+        update_working_state(mem, step="menu", turn_summary=f"Selected lang={lang}")
         await db.commit()
 
-    await callback.message.edit_text(f"{t('lang_set', lang)}\n\n{t('ask_degree_level', lang)}", reply_markup=degree_level_keyboard(lang))
+    await callback.message.edit_text(f"{t('lang_set', lang)}\n\n{_menu_text(lang, has_cv)}", reply_markup=main_menu_keyboard(lang))
+
+
+@dp.callback_query(F.data == "flow:lang")
+async def cb_switch_lang(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.edit_text(t("welcome", "en"), reply_markup=language_keyboard())
+
+
+@dp.callback_query(F.data == "flow:setup")
+async def cb_start_setup(callback: CallbackQuery) -> None:
+    await callback.answer()
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        update_working_state(mem, step="awaiting_degree_level")
+        await db.commit()
+        lang = mem.lang
+    await callback.message.edit_text(t("ask_degree_level", lang), reply_markup=degree_level_keyboard(lang))
+
+
+@dp.callback_query(F.data == "flow:new_cv")
+async def cb_start_new_cv(callback: CallbackQuery) -> None:
+    await callback.answer()
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        update_working_state(mem, step="ask_has_cv")
+        await db.commit()
+        lang = mem.lang
+    await callback.message.edit_text(t("ask_has_cv", lang), reply_markup=has_cv_keyboard(lang))
 
 
 @dp.callback_query(F.data.startswith("deg_lvl:"))
@@ -713,9 +866,19 @@ async def cb_start_sop(callback: CallbackQuery) -> None:
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        lang = mem.lang
+        if not _user_has_cv(bank):
+            update_working_state(mem, step="ask_has_cv")
+            await db.commit()
+            msg = (
+                "📄 برای نگارش <b>انگیزه‌نامه (SOP)</b> ابتدا به رزومه شما نیاز داریم! لطفاً رزومه را آپلود کنید یا از صفر بسازید:"
+                if lang == "fa"
+                else "📄 To draft a <b>Statement of Purpose (SOP)</b>, we need your CV first! Please upload your CV or build one from scratch:"
+            )
+            await callback.message.answer(msg, reply_markup=has_cv_keyboard(lang))
+            return
         update_working_state(mem, step="awaiting_sop_question")
         await db.commit()
-        lang = mem.lang
         txt = t("ask_sop_question", lang, projects=_format_sop_projects_hint(bank, lang))
     await callback.message.answer(txt, reply_markup=sop_step_keyboard(lang, "question"))
 
@@ -827,6 +990,17 @@ async def cb_start_rec(callback: CallbackQuery) -> None:
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        lang = mem.lang
+        if not _user_has_cv(bank):
+            update_working_state(mem, step="ask_has_cv")
+            await db.commit()
+            msg = (
+                "📄 برای نگارش <b>توصیه‌نامه</b> ابتدا به رزومه شما نیاز داریم! لطفاً رزومه را آپلود کنید یا از صفر بسازید:"
+                if lang == "fa"
+                else "📄 To draft a <b>Recommendation Letter</b>, we need your CV first! Please upload your CV or build one from scratch:"
+            )
+            await callback.message.answer(msg, reply_markup=has_cv_keyboard(lang))
+            return
         raw_uni = bank.education[0].university if bank.education else ""
         home_uni = _extract_clean_uni(raw_uni) if raw_uni else ""
         if home_uni and bank.education:
@@ -1474,6 +1648,16 @@ async def main() -> None:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured.")
     await init_db()
     bot = Bot(token=settings.telegram_bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    await bot.set_my_commands(
+        [
+            BotCommand(command="start", description="Main Menu & Setup"),
+            BotCommand(command="menu", description="Show Main Menu"),
+            BotCommand(command="new_cv", description="Create or Upload a New CV"),
+            BotCommand(command="new_sop", description="Draft a New SOP (requires CV)"),
+            BotCommand(command="new_rec", description="Draft a New Recommendation Letter (requires CV)"),
+            BotCommand(command="lang", description="Switch Language (EN / FA)"),
+        ]
+    )
     await dp.start_polling(bot)
 
 
