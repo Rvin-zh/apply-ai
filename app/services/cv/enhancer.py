@@ -65,7 +65,7 @@ async def translate_ta_to_english(raw_text: str, user_id: str) -> TranslatedTAEn
         ),
     )
     res = await agent.run(raw_text)
-    u = res.usage()
+    u = res.usage
     cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
     return res.output
 
@@ -84,7 +84,7 @@ async def translate_volunteer_to_english(raw_text: str, user_id: str) -> Transla
         ),
     )
     res = await agent.run(raw_text)
-    u = res.usage()
+    u = res.usage
     cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
     return res.output
 

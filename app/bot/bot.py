@@ -1,6 +1,7 @@
 """Aiogram v3 Telegram bot with 3-step target intake, answer validation, render lock, and full CV/SOP/Recommendation flows."""
 
 import asyncio
+import html
 import json
 import re
 from pathlib import Path
@@ -309,6 +310,7 @@ async def cb_set_lang(callback: CallbackQuery) -> None:
 
 @dp.callback_query(F.data.startswith("deg_lvl:"))
 async def cb_set_degree_level(callback: CallbackQuery) -> None:
+    await callback.answer()
     lvl = callback.data.split(":", 1)[1]
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
@@ -319,7 +321,6 @@ async def cb_set_degree_level(callback: CallbackQuery) -> None:
         lang = mem.lang
 
     await callback.message.edit_text(t("ask_country", lang))
-    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("prog:"))
@@ -353,6 +354,7 @@ async def cb_pick_program(callback: CallbackQuery) -> None:
 
 @dp.callback_query(F.data.startswith("cv_flow:"))
 async def cb_cv_flow(callback: CallbackQuery) -> None:
+    await callback.answer()
     choice = callback.data.split(":", 1)[1]
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
@@ -366,11 +368,11 @@ async def cb_cv_flow(callback: CallbackQuery) -> None:
             update_working_state(mem, step="awaiting_ta")
             await db.commit()
             await callback.message.edit_text(t("ask_ta", lang), reply_markup=yes_no_keyboard(lang, "ta"))
-    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("ta:"))
 async def cb_ta_branch(callback: CallbackQuery) -> None:
+    await callback.answer()
     ans = callback.data.split(":", 1)[1] == "yes"
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
@@ -389,11 +391,11 @@ async def cb_ta_branch(callback: CallbackQuery) -> None:
             update_working_state(mem, step="awaiting_volunteer", turn_summary="TA=False")
             await db.commit()
             await callback.message.edit_text(t("ask_volunteer", lang), reply_markup=yes_no_keyboard(lang, "vol"))
-    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("vol:"))
 async def cb_volunteer_branch(callback: CallbackQuery) -> None:
+    await callback.answer()
     ans = callback.data.split(":", 1)[1] == "yes"
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
@@ -414,7 +416,6 @@ async def cb_volunteer_branch(callback: CallbackQuery) -> None:
             await callback.message.edit_text(t("ask_gpa_links", lang), reply_markup=skip_keyboard(lang, "skip:gaps"))
         else:
             await _send_score_card(db, mem, callback.message, edit=True)
-    await callback.answer()
 
 
 @dp.callback_query(F.data == "skip:gaps")
@@ -457,6 +458,7 @@ async def _ask_next_improve_question(db: AsyncSession, mem: UserMemory, target_m
 
 @dp.callback_query(F.data == "flow:improve_cv")
 async def cb_improve_cv(callback: CallbackQuery) -> None:
+    await callback.answer()
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
@@ -498,6 +500,7 @@ async def cb_improve_cv(callback: CallbackQuery) -> None:
 
 @dp.callback_query(F.data == "improve:skip")
 async def cb_improve_skip(callback: CallbackQuery) -> None:
+    await callback.answer()
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
@@ -506,11 +509,11 @@ async def cb_improve_skip(callback: CallbackQuery) -> None:
             qs.pop(0)
             mem.pending_fields = qs
         await _ask_next_improve_question(db, mem, callback.message, edit=True)
-    await callback.answer()
 
 
 @dp.callback_query(F.data == "improve:ai_fill")
 async def cb_improve_ai_fill(callback: CallbackQuery) -> None:
+    await callback.answer("⏳ Drafting...", show_alert=False)
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
@@ -519,7 +522,6 @@ async def cb_improve_ai_fill(callback: CallbackQuery) -> None:
         current_q = qs[0] if qs else "CV detail"
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
 
-        await callback.answer("⏳ Drafting...", show_alert=False)
         await callback.message.edit_text("⏳ در حال نگارش پاسخ منطقی و طبیعی..." if lang == "fa" else "⏳ Drafting realistic, human-sounding answer...")
 
         from pydantic_ai import Agent
@@ -579,7 +581,7 @@ def _format_sop_projects_hint(bank: VerifiedFactBank, lang: str) -> str:
     if not titles:
         return ""
     lbl = "پروژه‌های شما:" if lang == "fa" else "Your CV projects:"
-    return f"\n\n📌 <b>{lbl}</b> " + ", ".join(titles[:4])
+    return f"\n\n📌 <b>{lbl}</b> " + ", ".join(html.escape(t_item) for t_item in titles[:4])
 
 
 async def _build_sop_uni_context(db: AsyncSession, mem: UserMemory, lang: str) -> str:
@@ -588,29 +590,29 @@ async def _build_sop_uni_context(db: AsyncSession, mem: UserMemory, lang: str) -
     cache_key = make_cache_key(mem.target_country or "", mem.target_university, mem.target_degrees or [])
     uk = (await db.execute(select(UniversityKnowledge).where(UniversityKnowledge.cache_key == cache_key))).scalar_one_or_none()
     if not uk:
-        return f"• {mem.target_university} ({', '.join(mem.target_degrees or [])})"
+        return f"• {html.escape(mem.target_university)} ({html.escape(', '.join(mem.target_degrees or []))})"
     lines: list[str] = []
     if uk.courses:
         c_lbl = "📚 <b>دروس مرتبط:</b>" if lang == "fa" else "📚 <b>Courses:</b>"
-        lines.append(f"{c_lbl} " + ", ".join(uk.courses[:5]))
+        lines.append(f"{c_lbl} " + ", ".join(html.escape(c) for c in uk.courses[:5]))
     if uk.labs or uk.priorities:
         l_lbl = "🔬 <b>آزمایشگاه‌ها و اولویت‌ها:</b>" if lang == "fa" else "🔬 <b>Labs &amp; Priorities:</b>"
         items = (uk.labs or [])[:3] + (uk.priorities or [])[:3]
-        lines.append(f"{l_lbl} " + ", ".join(dict.fromkeys(items)))
+        lines.append(f"{l_lbl} " + ", ".join(html.escape(x) for x in dict.fromkeys(items)))
     if uk.professors:
         p_lbl = "👨‍🏫 <b>اساتید:</b>" if lang == "fa" else "👨‍🏫 <b>Professors:</b>"
         prof_strs = []
         for p in uk.professors[:5]:
             if isinstance(p, dict):
-                nm = p.get("name", "")
-                tp = p.get("topic") or p.get("research") or ""
+                nm = html.escape(p.get("name", ""))
+                tp = html.escape((p.get("topic") or p.get("research") or "")[:45])
                 if nm:
-                    prof_strs.append(f"{nm} ({tp[:45]})" if tp else nm)
+                    prof_strs.append(f"{nm} ({tp})" if tp else nm)
             elif isinstance(p, str) and p:
-                prof_strs.append(p)
+                prof_strs.append(html.escape(p))
         if prof_strs:
             lines.append(f"{p_lbl}\n  • " + "\n  • ".join(prof_strs))
-    return "\n".join(lines) if lines else f"• {mem.target_university}"
+    return "\n".join(lines) if lines else f"• {html.escape(mem.target_university)}"
 
 
 def sop_step_keyboard(lang: str, step_tag: str) -> InlineKeyboardMarkup:
@@ -745,23 +747,23 @@ async def cb_sop_ai_fill(callback: CallbackQuery) -> None:
         if step_tag == "question":
             bank.sop_inputs.core_question = ai_ans
             upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
-            await callback.message.edit_text(f"✅ {ai_ans}")
+            await callback.message.edit_text(f"✅ {html.escape(ai_ans)}")
             await _advance_to_sop_proof(callback.message, db, mem, lang, edit=False)
         elif step_tag == "proof":
             bank.sop_inputs.strongest_proof_titles = [ai_ans]
             upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
-            await callback.message.edit_text(f"✅ {ai_ans}")
+            await callback.message.edit_text(f"✅ {html.escape(ai_ans)}")
             await _advance_to_sop_fit(callback.message, db, mem, lang, edit=False)
         elif step_tag == "fit":
             bank.sop_inputs.selected_courses_labs = [ai_ans]
             upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
-            await callback.message.edit_text(f"✅ {ai_ans}")
+            await callback.message.edit_text(f"✅ {html.escape(ai_ans)}")
             await _advance_to_sop_goal(callback.message, db, mem, lang, edit=False)
         elif step_tag == "goal":
             bank.sop_inputs.post_grad_goal = ai_ans
             upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
             await db.commit()
-            await callback.message.edit_text(f"✅ {ai_ans}")
+            await callback.message.edit_text(f"✅ {html.escape(ai_ans)}")
             await _finalize_sop(callback.message, mem, db, user_id, lang)
 
 
@@ -820,6 +822,7 @@ def duration_format_keyboard(lang: str) -> InlineKeyboardMarkup:
 
 @dp.callback_query(F.data == "flow:rec")
 async def cb_start_rec(callback: CallbackQuery) -> None:
+    await callback.answer()
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
@@ -837,14 +840,14 @@ async def cb_start_rec(callback: CallbackQuery) -> None:
         kb = InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text=f"🏛️ {home_uni[:50]}", callback_data="rec:use_cv_uni")]]
         )
-        await callback.message.answer(t("ask_rec_uni_cv", lang, uni=home_uni), reply_markup=kb)
+        await callback.message.answer(t("ask_rec_uni_cv", lang, uni=html.escape(home_uni)), reply_markup=kb)
     else:
         await callback.message.answer(t("ask_rec_uni", lang))
-    await callback.answer()
 
 
 @dp.callback_query(F.data == "rec:use_cv_uni")
 async def cb_rec_use_cv_uni(callback: CallbackQuery) -> None:
+    await callback.answer()
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
@@ -856,11 +859,11 @@ async def cb_rec_use_cv_uni(callback: CallbackQuery) -> None:
         await db.commit()
         lang = mem.lang
     await callback.message.edit_text(t("ask_rec_prof", lang))
-    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("rec_uni_pick:"))
 async def cb_rec_uni_pick(callback: CallbackQuery) -> None:
+    await callback.answer()
     idx = int(callback.data.split(":", 1)[1])
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
@@ -874,11 +877,11 @@ async def cb_rec_uni_pick(callback: CallbackQuery) -> None:
         update_working_state(mem, step="awaiting_rec_prof", pending_fields=[])
         await db.commit()
     await callback.message.edit_text(t("ask_rec_prof", lang))
-    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("rec_prof_pick:"))
 async def cb_rec_prof_pick(callback: CallbackQuery) -> None:
+    await callback.answer()
     idx = int(callback.data.split(":", 1)[1])
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
@@ -903,11 +906,11 @@ async def cb_rec_prof_pick(callback: CallbackQuery) -> None:
         update_working_state(mem, step="awaiting_rec_duration_format", pending_fields=[])
         await db.commit()
     await callback.message.edit_text(t("ask_rec_duration_format", lang), reply_markup=duration_format_keyboard(lang))
-    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("rec_dur:"))
 async def cb_rec_dur_format(callback: CallbackQuery) -> None:
+    await callback.answer()
     fmt = callback.data.split(":", 1)[1]
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
@@ -917,11 +920,11 @@ async def cb_rec_dur_format(callback: CallbackQuery) -> None:
         await db.commit()
     prompt_key = "ask_rec_dates" if fmt == "dates" else "ask_rec_years"
     await callback.message.edit_text(t(prompt_key, lang))
-    await callback.answer()
 
 
 @dp.callback_query(F.data == "rec:skip_courses")
 async def cb_rec_skip_courses(callback: CallbackQuery) -> None:
+    await callback.answer()
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
@@ -929,7 +932,6 @@ async def cb_rec_skip_courses(callback: CallbackQuery) -> None:
         await db.commit()
         lang = mem.lang
     await callback.message.edit_text(t("ask_rec_activities", lang))
-    await callback.answer()
 
 
 @dp.callback_query(F.data == "rec:find_email")
