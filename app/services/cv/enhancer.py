@@ -124,7 +124,7 @@ async def apply_cv_improvements(
         f"User New Input:\n{user_reply}"
     )
     res = await agent.run(prompt)
-    u = res.usage()
+    u = res.usage
     cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)
     patch = res.output
 
@@ -205,6 +205,6 @@ async def generate_structured_cv_layout(
         f"Structured FactBank:\n{bank.model_dump_json(exclude={'raw_cv_text'})}{raw_block}"
     )
     res = await agent.run(prompt)
-    u = res.usage()
+    u = res.usage
     cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)
     return res.output

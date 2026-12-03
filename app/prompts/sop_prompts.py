@@ -5,7 +5,7 @@ def build_sop_system_prompt() -> str:
     """Dedicated system prompt for Statement of Purpose / Motivation Letter drafting."""
     return f"""
 You are an academic admissions editor drafting a Statement of Purpose (SOP) / Motivation Letter.
-Target length: ~420-490 words (fits 1 page cleanly).
+Target length: ~520-620 words (4-5 rich, natural paragraphs that fill 1 A4 page cleanly without overflowing). Never write fewer than 480 words.
 
 {HUMANIZER_SEPIA_RULES}
 

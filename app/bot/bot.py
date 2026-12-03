@@ -9,7 +9,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,7 +33,7 @@ from app.services.search.logo_verifier import fetch_and_verify_university_header
 from app.services.search.program_finder import discover_relevant_programmes
 from app.services.search.router import MultiSearchRouter
 from app.services.search.university_research import make_cache_key, research_university_profile, slugify
-from app.services.sop.service import generate_sop_document
+from app.services.sop.service import draft_sop_step_ai_answer, generate_sop_document
 
 dp = Dispatcher()
 _RENDERING_USERS: set[str] = set()
@@ -295,6 +295,7 @@ def degree_level_keyboard(lang: str) -> InlineKeyboardMarkup:
 
 @dp.callback_query(F.data.startswith("lang:"))
 async def cb_set_lang(callback: CallbackQuery) -> None:
+    await callback.answer()
     lang = callback.data.split(":", 1)[1]
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
@@ -304,7 +305,6 @@ async def cb_set_lang(callback: CallbackQuery) -> None:
         await db.commit()
 
     await callback.message.edit_text(f"{t('lang_set', lang)}\n\n{t('ask_degree_level', lang)}", reply_markup=degree_level_keyboard(lang))
-    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("deg_lvl:"))
@@ -536,7 +536,7 @@ async def cb_improve_ai_fill(callback: CallbackQuery) -> None:
                 ),
             )
             res = await agent.run(f"Question: {current_q}\nExisting CV:\n{bank.raw_cv_text[:2500]}")
-            u = res.usage()
+            u = res.usage
             cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
             ai_ans = str(res.output).strip()
         except Exception:
@@ -613,12 +613,21 @@ async def _build_sop_uni_context(db: AsyncSession, mem: UserMemory, lang: str) -
     return "\n".join(lines) if lines else f"• {mem.target_university}"
 
 
+def sop_step_keyboard(lang: str, step_tag: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=t("btn_ai_fill", lang), callback_data=f"sop:ai_fill:{step_tag}")],
+            [InlineKeyboardButton(text=t("btn_skip", lang), callback_data=f"sop:skip_{step_tag}")],
+        ]
+    )
+
+
 async def _advance_to_sop_proof(message: Message, db: AsyncSession, mem: UserMemory, lang: str, edit: bool = False) -> None:
     bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
     update_working_state(mem, step="awaiting_sop_proof")
     await db.commit()
     txt = t("ask_sop_proof", lang, projects=_format_sop_projects_hint(bank, lang))
-    kb = skip_keyboard(lang, "sop:skip_proof")
+    kb = sop_step_keyboard(lang, "proof")
     await (message.edit_text(txt, reply_markup=kb) if edit else message.answer(txt, reply_markup=kb))
 
 
@@ -628,7 +637,7 @@ async def _advance_to_sop_fit(message: Message, db: AsyncSession, mem: UserMemor
     uni = mem.target_university or "target university"
     ctx_txt = await _build_sop_uni_context(db, mem, lang)
     txt = t("ask_sop_uni_fit", lang, university=uni, context=ctx_txt)
-    kb = skip_keyboard(lang, "sop:skip_fit")
+    kb = sop_step_keyboard(lang, "fit")
     await (message.edit_text(txt, reply_markup=kb) if edit else message.answer(txt, reply_markup=kb))
 
 
@@ -637,7 +646,7 @@ async def _advance_to_sop_goal(message: Message, db: AsyncSession, mem: UserMemo
     await db.commit()
     uni = mem.target_university or "target university"
     txt = t("ask_sop_goal", lang, university=uni)
-    kb = skip_keyboard(lang, "sop:skip_goal")
+    kb = sop_step_keyboard(lang, "goal")
     await (message.edit_text(txt, reply_markup=kb) if edit else message.answer(txt, reply_markup=kb))
 
 
@@ -697,6 +706,7 @@ async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, use
 
 @dp.callback_query(F.data == "flow:sop")
 async def cb_start_sop(callback: CallbackQuery) -> None:
+    await callback.answer()
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
@@ -705,8 +715,54 @@ async def cb_start_sop(callback: CallbackQuery) -> None:
         await db.commit()
         lang = mem.lang
         txt = t("ask_sop_question", lang, projects=_format_sop_projects_hint(bank, lang))
-    await callback.message.answer(txt, reply_markup=skip_keyboard(lang, "sop:skip_question"))
-    await callback.answer()
+    await callback.message.answer(txt, reply_markup=sop_step_keyboard(lang, "question"))
+
+
+@dp.callback_query(F.data.startswith("sop:ai_fill:"))
+async def cb_sop_ai_fill(callback: CallbackQuery) -> None:
+    await callback.answer("⏳ Drafting...", show_alert=False)
+    step_tag = callback.data.split(":", 2)[2]
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        await callback.message.edit_text(
+            "🤖 Drafting a natural, human-sounding answer from your CV & target profile..."
+            if lang == "en"
+            else "🤖 در حال نگارش پاسخ طبیعی و انسانی بر اساس رزومه و دانشگاه هدف..."
+        )
+        uni_ctx = await _build_sop_uni_context(db, mem, lang)
+        fact_summary = build_prompt_context(mem, ["identity", "education", "projects", "research_experience", "work_experience", "skills"])
+        ai_ans = await draft_sop_step_ai_answer(
+            step_tag=step_tag,
+            fact_summary=fact_summary,
+            target_uni=mem.target_university or "Target University",
+            uni_context=uni_ctx,
+            user_id=user_id,
+            lang=lang,
+        )
+        if step_tag == "question":
+            bank.sop_inputs.core_question = ai_ans
+            upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+            await callback.message.edit_text(f"✅ {ai_ans}")
+            await _advance_to_sop_proof(callback.message, db, mem, lang, edit=False)
+        elif step_tag == "proof":
+            bank.sop_inputs.strongest_proof_titles = [ai_ans]
+            upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+            await callback.message.edit_text(f"✅ {ai_ans}")
+            await _advance_to_sop_fit(callback.message, db, mem, lang, edit=False)
+        elif step_tag == "fit":
+            bank.sop_inputs.selected_courses_labs = [ai_ans]
+            upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+            await callback.message.edit_text(f"✅ {ai_ans}")
+            await _advance_to_sop_goal(callback.message, db, mem, lang, edit=False)
+        elif step_tag == "goal":
+            bank.sop_inputs.post_grad_goal = ai_ans
+            upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+            await db.commit()
+            await callback.message.edit_text(f"✅ {ai_ans}")
+            await _finalize_sop(callback.message, mem, db, user_id, lang)
 
 
 @dp.callback_query(F.data == "sop:skip_question")
@@ -1073,7 +1129,9 @@ async def cb_render_cv(callback: CallbackQuery) -> None:
             target_degrees=mem.target_degrees,
         )
         out_pdf: Path = settings.outputs_dir / f"{user_id}_cv.pdf"
-        render_academic_cv_pdf(full_cv.model_dump(), out_pdf)
+        page_sz = "letter" if "letter" in (bank.cv_layout or "") else "a4"
+        tgt_pages = 2 if "2page" in (bank.cv_layout or "") else 1
+        render_academic_cv_pdf(full_cv.model_dump(), out_pdf, page_size_name=page_sz, target_pages=tgt_pages)
         await wait_msg.delete()
         await callback.message.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
     finally:
@@ -1396,6 +1454,17 @@ async def handle_text_step(message: Message) -> None:
             return
 
     await message.answer(t("welcome", "en"), reply_markup=language_keyboard())
+
+
+@dp.errors()
+async def on_bot_error(event: ErrorEvent) -> None:
+    logger.exception("Unhandled Telegram dispatcher error: %s", event.exception)
+    msg = event.update.message or (event.update.callback_query.message if event.update.callback_query else None)
+    if msg:
+        try:
+            await msg.answer("⚠️ Something went wrong while processing that step. Please try again or send /start.")
+        except Exception:
+            pass
 
 
 async def main() -> None:

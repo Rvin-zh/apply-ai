@@ -35,29 +35,28 @@ def register_ligature_safe_fonts() -> str:
     return "Helvetica"
 
 
-def render_document_pdf(
+def _build_document_pdf_once(
     doc_dict: dict,
     out_pdf: Path,
-    page_size_name: str = "a4",
-    logo_path: str | None = None,
+    pagesize,
+    logo_path: str | None,
+    compact: bool = False,
 ) -> PDFVerificationResult:
-    """Render a doc_editor JSON dict into a ligature-safe PDF and verify with pypdf."""
     base_font = register_ligature_safe_fonts()
     bold_font = f"{base_font}-Bold"
-    pagesize = letter if page_size_name.lower() == "letter" else A4
-
-    out_pdf.parent.mkdir(parents=True, exist_ok=True)
     meta = doc_dict.get("metadata", {})
     sections = doc_dict.get("sections", {})
     section_order = doc_dict.get("section_order", list(sections.keys()))
 
+    lr_margin = (15 if compact else 18) * mm
+    tb_margin = (12 if compact else 15) * mm
     pdf = SimpleDocTemplate(
         str(out_pdf),
         pagesize=pagesize,
-        leftMargin=20 * mm,
-        rightMargin=20 * mm,
-        topMargin=16 * mm,
-        bottomMargin=16 * mm,
+        leftMargin=lr_margin,
+        rightMargin=lr_margin,
+        topMargin=tb_margin,
+        bottomMargin=tb_margin,
         title=meta.get("title", "Application Document"),
         author=meta.get("name", "Applicant"),
     )
@@ -66,11 +65,13 @@ def render_document_pdf(
     muted = colors.HexColor("#52525B")
     accent = colors.HexColor("#1E3A5F")
 
-    s_name = ParagraphStyle("Name", fontName=bold_font, fontSize=14, leading=17, textColor=ink, spaceAfter=2)
-    s_contact = ParagraphStyle("Contact", fontName=base_font, fontSize=9, leading=12, textColor=muted, spaceAfter=6)
-    s_title = ParagraphStyle("Title", fontName=bold_font, fontSize=11, leading=14, textColor=accent, spaceBefore=4, spaceAfter=6)
-    s_sec = ParagraphStyle("SecHead", fontName=bold_font, fontSize=10, leading=13, textColor=accent, spaceBefore=7, spaceAfter=3, keepWithNext=True)
-    s_body = ParagraphStyle("Body", fontName=base_font, fontSize=9.5, leading=13, textColor=ink, spaceAfter=4)
+    body_fs = 8.9 if compact else 9.4
+    body_lead = 11.4 if compact else 12.6
+    s_name = ParagraphStyle("Name", fontName=bold_font, fontSize=13.5 if compact else 14, leading=16.5, textColor=ink, spaceAfter=2)
+    s_contact = ParagraphStyle("Contact", fontName=base_font, fontSize=8.5 if compact else 9, leading=11.5, textColor=muted, spaceAfter=5)
+    s_title = ParagraphStyle("Title", fontName=bold_font, fontSize=10.5 if compact else 11, leading=13.5, textColor=accent, spaceBefore=3, spaceAfter=5)
+    s_sec = ParagraphStyle("SecHead", fontName=bold_font, fontSize=9.5 if compact else 10, leading=12.5, textColor=accent, spaceBefore=5 if compact else 7, spaceAfter=2.5, keepWithNext=True)
+    s_body = ParagraphStyle("Body", fontName=base_font, fontSize=body_fs, leading=body_lead, textColor=ink, spaceAfter=3.2 if compact else 4.5)
 
     story: list = []
     if logo_path and Path(logo_path).exists():
@@ -83,7 +84,7 @@ def render_document_pdf(
         story.append(Paragraph(escape(meta["name"]), s_name))
     if meta.get("contact"):
         story.append(Paragraph(escape(meta["contact"]), s_contact))
-    story.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#D4D4D8"), spaceAfter=8))
+    story.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#D4D4D8"), spaceAfter=6 if compact else 8))
 
     if meta.get("title"):
         story.append(Paragraph(escape(meta["title"]), s_title))
@@ -105,7 +106,22 @@ def render_document_pdf(
             story.append(Paragraph(escape(" ".join(items)), s_body))
 
     pdf.build(story)
-    res = verify_pdf_ligatures(out_pdf)
+    return verify_pdf_ligatures(out_pdf)
+
+
+def render_document_pdf(
+    doc_dict: dict,
+    out_pdf: Path,
+    page_size_name: str = "a4",
+    logo_path: str | None = None,
+    target_pages: int = 1,
+) -> PDFVerificationResult:
+    """Render a doc_editor JSON dict into a ligature-safe PDF, auto-compacting if a 1-page document overflows."""
+    pagesize = letter if page_size_name.lower() == "letter" else A4
+    out_pdf.parent.mkdir(parents=True, exist_ok=True)
+    res = _build_document_pdf_once(doc_dict, out_pdf, pagesize, logo_path, compact=False)
+    if target_pages == 1 and res.page_count > 1:
+        res = _build_document_pdf_once(doc_dict, out_pdf, pagesize, logo_path, compact=True)
     return res
 
 
@@ -119,27 +135,27 @@ def _bold_prefix(text: str) -> str:
     return escape(text)
 
 
-def render_academic_cv_pdf(
+def _build_academic_cv_once(
     cv_data: dict,
     out_pdf: Path,
-    page_size_name: str = "a4",
+    pagesize,
+    compact: bool = False,
 ) -> PDFVerificationResult:
-    """Render a FullAcademicCV dict with render_pdfs.py typography (section rules, entry headings, hanging bullets)."""
     base_font = register_ligature_safe_fonts()
     bold_font = f"{base_font}-Bold"
     italic_font = f"{base_font}-Italic"
     if italic_font not in pdfmetrics.getRegisteredFontNames():
         italic_font = base_font
-    pagesize = letter if page_size_name.lower() == "letter" else A4
 
-    out_pdf.parent.mkdir(parents=True, exist_ok=True)
+    lr_margin = (12 if compact else 15) * mm
+    tb_margin = (10 if compact else 13) * mm
     pdf = SimpleDocTemplate(
         str(out_pdf),
         pagesize=pagesize,
-        leftMargin=15 * mm,
-        rightMargin=15 * mm,
-        topMargin=13 * mm,
-        bottomMargin=13 * mm,
+        leftMargin=lr_margin,
+        rightMargin=lr_margin,
+        topMargin=tb_margin,
+        bottomMargin=tb_margin,
         title=f"{cv_data.get('name', 'Applicant')} - Curriculum Vitae",
         author=cv_data.get("name", "Applicant"),
     )
@@ -149,12 +165,12 @@ def render_academic_cv_pdf(
     accent = colors.HexColor("#1E3A5F")
     rule_color = colors.HexColor("#CBD5E1")
 
-    s_name = ParagraphStyle("CVName", fontName=bold_font, fontSize=14.8, leading=17.2, textColor=ink, spaceAfter=1.5)
-    s_contact = ParagraphStyle("CVContact", fontName=base_font, fontSize=8.7, leading=11.2, textColor=muted, spaceAfter=3.5)
-    s_section = ParagraphStyle("CVSection", fontName=bold_font, fontSize=9.6, leading=11.8, textColor=accent, spaceBefore=5.0, spaceAfter=1.8, keepWithNext=True)
-    s_entry_title = ParagraphStyle("CVEntryTitle", fontName=bold_font, fontSize=9.2, leading=11.5, textColor=ink, spaceBefore=2.0, spaceAfter=0.6, keepWithNext=True)
-    s_entry_sub = ParagraphStyle("CVEntrySub", fontName=italic_font, fontSize=8.5, leading=10.8, textColor=muted, spaceAfter=1.6, keepWithNext=True)
-    s_bullet = ParagraphStyle("CVBullet", fontName=base_font, fontSize=9.0, leading=11.4, textColor=ink, leftIndent=8, firstLineIndent=-8, spaceAfter=1.5)
+    s_name = ParagraphStyle("CVName", fontName=bold_font, fontSize=14.0 if compact else 14.8, leading=16.0 if compact else 17.2, textColor=ink, spaceAfter=1.2)
+    s_contact = ParagraphStyle("CVContact", fontName=base_font, fontSize=8.2 if compact else 8.7, leading=10.2 if compact else 11.2, textColor=muted, spaceAfter=2.5 if compact else 3.5)
+    s_section = ParagraphStyle("CVSection", fontName=bold_font, fontSize=9.0 if compact else 9.6, leading=10.8 if compact else 11.8, textColor=accent, spaceBefore=3.5 if compact else 5.0, spaceAfter=1.2 if compact else 1.8, keepWithNext=True)
+    s_entry_title = ParagraphStyle("CVEntryTitle", fontName=bold_font, fontSize=8.6 if compact else 9.2, leading=10.4 if compact else 11.5, textColor=ink, spaceBefore=1.4 if compact else 2.0, spaceAfter=0.4, keepWithNext=True)
+    s_entry_sub = ParagraphStyle("CVEntrySub", fontName=italic_font, fontSize=8.0 if compact else 8.5, leading=9.8 if compact else 10.8, textColor=muted, spaceAfter=1.0 if compact else 1.6, keepWithNext=True)
+    s_bullet = ParagraphStyle("CVBullet", fontName=base_font, fontSize=8.3 if compact else 9.0, leading=10.3 if compact else 11.4, textColor=ink, leftIndent=8, firstLineIndent=-8, spaceAfter=1.0 if compact else 1.5)
 
     story: list = [
         Paragraph(escape(cv_data.get("name", "Applicant")), s_name),
@@ -167,7 +183,7 @@ def render_academic_cv_pdf(
         if not title or not entries:
             continue
         story.append(Paragraph(escape(title), s_section))
-        story.append(HRFlowable(width="100%", thickness=0.5, color=rule_color, spaceBefore=0, spaceAfter=2.0))
+        story.append(HRFlowable(width="100%", thickness=0.5, color=rule_color, spaceBefore=0, spaceAfter=1.4 if compact else 2.0))
         for entry in entries:
             if entry.get("heading"):
                 story.append(Paragraph(escape(entry["heading"]), s_entry_title))
@@ -180,6 +196,21 @@ def render_academic_cv_pdf(
 
     pdf.build(story)
     return verify_pdf_ligatures(out_pdf)
+
+
+def render_academic_cv_pdf(
+    cv_data: dict,
+    out_pdf: Path,
+    page_size_name: str = "a4",
+    target_pages: int = 1,
+) -> PDFVerificationResult:
+    """Render a FullAcademicCV dict with render_pdfs.py typography and auto-compact if 1-page layout overflows."""
+    pagesize = letter if page_size_name.lower() == "letter" else A4
+    out_pdf.parent.mkdir(parents=True, exist_ok=True)
+    res = _build_academic_cv_once(cv_data, out_pdf, pagesize, compact=False)
+    if target_pages == 1 and res.page_count > 1:
+        res = _build_academic_cv_once(cv_data, out_pdf, pagesize, compact=True)
+    return res
 
 
 def verify_pdf_ligatures(pdf_path: Path) -> PDFVerificationResult:

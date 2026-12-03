@@ -151,7 +151,13 @@ def render_recommendation_docx(
     r_date.font.size = Pt(9.5)
     r_date.font.color.rgb = muted
 
-    # Body paragraphs
+    # Body paragraphs (auto-tighten slightly if longer than 340 words to keep signature on page 1)
+    total_body_words = sum(
+        len((v.strip() if isinstance(v, str) else " ".join(v)).split())
+        for k, v in sections.items()
+        if k != "closing"
+    )
+    compact_docx = total_body_words > 340
     closing_text = "Sincerely,"
     for sec_id in section_order:
         raw_sec = sections.get(sec_id, [])
@@ -162,20 +168,20 @@ def render_recommendation_docx(
             closing_text = text.split("\n")[0].strip() or "Sincerely,"
             continue
         p = doc.add_paragraph()
-        p.paragraph_format.space_after = Pt(8)
-        p.paragraph_format.line_spacing = 1.15
+        p.paragraph_format.space_after = Pt(6 if compact_docx else 8)
+        p.paragraph_format.line_spacing = 1.12 if compact_docx else 1.15
         if sec_id != "salutation":
             p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
         run = p.add_run(text)
         run.font.name = "Calibri"
-        run.font.size = Pt(10.5)
+        run.font.size = Pt(10.0 if compact_docx else 10.5)
         if sec_id == "salutation":
             run.bold = True
 
     # Signature block (separate Sincerely + blank space + signature line)
     p_close = doc.add_paragraph()
-    p_close.paragraph_format.space_before = Pt(14)
-    p_close.paragraph_format.space_after = Pt(26)
+    p_close.paragraph_format.space_before = Pt(10 if compact_docx else 14)
+    p_close.paragraph_format.space_after = Pt(18 if compact_docx else 26)
     r_close = p_close.add_run(closing_text)
     r_close.font.name = "Calibri"
     r_close.font.size = Pt(10.5)
