@@ -1,0 +1,38 @@
+name: Test & Deploy to Oracle VM
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run unit & E2E tests
+        run: pytest -q
+
+      - name: Deploy to Oracle VM (129.151.134.105)
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          tar --exclude='__pycache__' --exclude='*.pyc' -czf - app pyproject.toml scripts | \
+            ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no opc@129.151.134.105 \
+            'tar -xzf - -C /home/opc/apply-ai && sudo systemctl restart apply-ai.service apply-ai-bot.service && sudo systemctl is-active apply-ai.service apply-ai-bot.service'
