@@ -42,7 +42,7 @@ async def generate_recommendation_document(
         model_name = settings.llm_default_model
         agent = create_recommender_agent(model_name)
         result = await agent.run(
-            f"Draft a clear, natural, human-sounding 280-340 word English faculty recommendation letter (sections: salutation, p1, p2, p3, p4, closing) using only these verified facts. Do NOT mention any destination university or specific target programme, and never use 'without reservation':\n{prompt_context}"
+            f"Draft a clear, natural, human-sounding 220-285 word English faculty recommendation letter (sections: salutation, p1, p2, p3, p4, closing) using only these verified facts. Do NOT mention overall university GPA, do NOT repeat the course/grade in multiple paragraphs, do NOT write meta-disclaimers, do NOT mention any destination university or target programme, and never use 'without reservation':\n{prompt_context}"
         )
         usage = result.usage
         cost_tracker.record_usage(user_id, model_name, usage.input_tokens or 0, usage.output_tokens or 0)
@@ -56,13 +56,12 @@ async def generate_recommendation_document(
         draft = SectionedDraft(sections=out.sections)
 
     editor, stats = materialize_through_doc_editor(draft, final_meta)
-    if draft_override is None and stats["total_words"] < 250:
+    if draft_override is None and stats["total_words"] < 200:
         try:
             cost_tracker.check_budget(user_id)
             exp_res = await agent.run(
                 f"The previous draft was only {stats['total_words']} words. "
-                f"Expand p1, p2, p3, and p4 slightly to reach 280-330 words total in simple, natural human prose using ONLY these verified facts, "
-                f"keeping the exact academic rank and 'To Whom It May Concern,' with zero destination university or target programme names, and never using 'without reservation':\n{prompt_context}"
+                f"Expand p2 and p3 naturally to reach 230-280 words total in simple, human prose without repeating facts, without mentioning overall GPA, and without meta-disclaimers:\n{prompt_context}"
             )
             u2 = exp_res.usage
             cost_tracker.record_usage(user_id, model_name, u2.input_tokens or 0, u2.output_tokens or 0)

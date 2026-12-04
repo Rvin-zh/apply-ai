@@ -1250,7 +1250,14 @@ async def _finalize_recommendation(
             upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
             await db.commit()
 
-    ctx = build_prompt_context(mem, ["identity", "education", "rec_inputs"])
+    rec_ctx = {
+        "lang": mem.lang,
+        "applicant_name": bank.identity.full_name or "Applicant",
+        "home_university": uni_name,
+        "degree": bank.education[0].degree if bank.education else "",
+        "rec_inputs": bank.rec_inputs.model_dump(),
+    }
+    ctx = json.dumps(rec_ctx, ensure_ascii=False)
     meta = {
         "letterhead": letterhead,
         "uni_name": uni_name,
