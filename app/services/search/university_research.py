@@ -61,9 +61,9 @@ async def research_university_profile(
 
         topic_raw = " ".join(degrees[:2])
         topic = topic_raw if topic_raw.isascii() and topic_raw.strip() else "computer science"
-        oa_task = openalex.search_authors_and_works(university, topic, max_results=5)
-        web_task = router.search(f"{university} {topic} curriculum courses", max_results=5)
-        lab_task = router.search(f"{university} {topic} research labs professors", max_results=5)
+        oa_task = openalex.search_authors_and_works(university, topic, max_results=6)
+        web_task = router.search(f"{university} {topic} curriculum courses", max_results=6)
+        lab_task = router.search(f"{university} {topic} research labs professors", max_results=6)
 
         oa_data, web_hits, lab_hits = await asyncio.gather(
             oa_task, web_task, lab_task, return_exceptions=True
@@ -78,9 +78,9 @@ async def research_university_profile(
         l_hits = lab_hits if isinstance(lab_hits, list) else []
 
         courses = [h.title for h in hits if h.title][:6]
-        labs = [w["title"] for w in works if w.get("title")][:4] or [h.title for h in l_hits if h.title][:4]
+        labs = [w["title"] for w in works if w.get("title")][:6] or [h.title for h in l_hits if h.title][:6]
         if not professors and l_hits:
-            professors = [{"name": h.title[:80], "topic": topic, "sample_paper": h.url} for h in l_hits[:3] if h.title]
+            professors = [{"name": h.title[:80], "topic": topic, "sample_paper": h.url} for h in l_hits[:6] if h.title]
         raw_sources = [h.url for h in [*hits, *l_hits] if h.url][:6]
 
         if existing is None:
