@@ -8,7 +8,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.db.models import UniversityKnowledge
-from app.services.search.logo_verifier import fetch_and_verify_university_header
 from app.services.search.router import MultiSearchRouter, OpenAlexBackend
 
 _HOT_CACHE: TTLCache[str, dict] = TTLCache(maxsize=512, ttl=3600)
@@ -62,25 +61,16 @@ async def research_university_profile(
 
         topic_raw = " ".join(degrees[:2])
         topic = topic_raw if topic_raw.isascii() and topic_raw.strip() else "computer science"
-        header_task = fetch_and_verify_university_header(university, uni_slug)
         oa_task = openalex.search_authors_and_works(university, topic, max_results=5)
         web_task = router.search(f"{university} {topic} curriculum courses", max_results=5)
         lab_task = router.search(f"{university} {topic} research labs professors", max_results=5)
 
-        header, oa_data, web_hits, lab_hits = await asyncio.gather(
-            header_task, oa_task, web_task, lab_task, return_exceptions=True
+        oa_data, web_hits, lab_hits = await asyncio.gather(
+            oa_task, web_task, lab_task, return_exceptions=True
         )
 
-        if isinstance(header, Exception):
-            header_dict = {"official_name": university}
-            official_domain, city, logo_url, logo_path, logo_verified = "", "", "", "", False
-        else:
-            header_dict = header.header_details
-            official_domain = header.official_domain
-            city = header.city
-            logo_url = header.logo_url
-            logo_path = header.logo_path
-            logo_verified = header.logo_verified
+        header_dict = {"official_name": university}
+        official_domain, city, logo_url, logo_path, logo_verified = "", "", "", "", False
 
         professors = oa_data.get("professors", []) if isinstance(oa_data, dict) else []
         works = oa_data.get("works", []) if isinstance(oa_data, dict) else []
