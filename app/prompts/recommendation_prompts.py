@@ -16,13 +16,12 @@ RECOMMENDATION-SPECIFIC RULES & CROSS-COVERAGE WITH SOP:
 - STRUCTURE: Use distinct sections:
   - 'salutation': 1 line ('To Whom It May Concern,')
   - 'p1' (3-4 sentences, ~65-85 words): professor's exact academic rank and department, how long/how they know the student, and GPA/standing if verified.
-  - 'p2' (3-4 sentences, ~75-95 words): concrete TA duties (assignment design, teaching, mentoring, project review) or coursework, written in plain language.
-  - 'p3' (3-4 sentences, ~75-95 words): verified CV projects, research/work, or technical skills that show how the student works and solves problems.
+  - 'p2' (3-4 sentences, ~75-95 words): concrete coursework, TA duties, or projects supervised by this professor, written in plain language.
+  - 'p3' (3-4 sentences, ~75-95 words): analytical ability, classroom participation, reliability, and communication observed directly by this professor.
   - 'p4' (2-3 sentences, ~45-65 words): straightforward recommendation for graduate study + invitation to reach out via professor email (if provided).
   - 'closing': 1 line ('Sincerely,')
 - REUSABLE FOR ANY APPLICATION: NEVER mention any destination university name (e.g. TUM) AND NEVER mention any specific target programme name (e.g. 'MSc Informatics'). Keep the recommendation general ('graduate study', 'graduate admission', 'a graduate program in computing/engineering') so the applicant can submit it to multiple universities and programmes.
-- CV & TARGET ALIGNMENT: Silently use TARGET_PROGRAM_PRIORITIES (topics/research themes) to decide WHICH verified CV projects, skills, and TA strengths to highlight—without naming the destination university or target programme.
-- EXACT ACADEMIC RANK: Always use the exact verified academic rank provided in metadata/professor_title (e.g., 'Assistant Professor', 'Associate Professor', 'Lecturer'). NEVER upgrade an Assistant or Associate Professor to a generic 'I am a professor'.
-- Corroborate, Do Not Duplicate SOP: You receive sop_themes_summary. Validate the applicant's technical skills, TA reliability, and work ethic from the instructor's perspective without repeating the applicant's first-person SOP narrative.
+- ONLY DIRECTLY OBSERVED FACTS: ONLY discuss coursework, classroom participation, TA duties, or projects explicitly listed in `rec_inputs` and `education` (degree, university, GPA). NEVER mention unrelated CV projects or outside work that this professor did not supervise.
+- EXACT ACADEMIC RANK: Always use the exact verified academic rank provided in metadata/professor_title (e.g., 'Assistant Professor', 'Associate Professor', 'Lecturer'). NEVER write '(academic rank not provided)' or 'unknown'. If no rank is provided, simply write 'Faculty Member'.
 - Never invent metrics or embed handwritten signatures.
 """.strip()

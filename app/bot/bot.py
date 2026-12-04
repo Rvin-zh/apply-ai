@@ -596,7 +596,7 @@ async def _ask_next_improve_question(db: AsyncSession, mem: UserMemory, target_m
         text = t("ask_improve_cv", lang, idx=idx, total=total, question=q)
         update_working_state(mem, step="awaiting_cv_improvements")
         await db.commit()
-        kb = improve_q_keyboard(lang)
+        kb = skip_keyboard(lang, "improve:skip") if len(qs) <= 3 else improve_q_keyboard(lang)
     else:
         text = t("ask_improve_extra", lang)
         update_working_state(mem, step="awaiting_cv_extra")
@@ -808,9 +808,9 @@ async def _advance_to_sop_goal(message: Message, db: AsyncSession, mem: UserMemo
 async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, user_id: str, lang: str) -> None:
     bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
     status_msg = await message.answer(
-        "✍️ Drafting humanized SOP... (this may take a few seconds; check logs if it stalls)"
+        "✍️ Drafting humanized SOP... (this may take a few seconds; contact admin if it stalls)"
         if lang == "en"
-        else "✍️ در حال نگارش SOP استاندارد... (ممکن است چند ثانیه طول بکشد؛ در صورت خطا لاگ‌ها را بررسی کنید)"
+        else "✍️ در حال نگارش SOP استاندارد... (ممکن است چند ثانیه طول بکشد؛ در صورت خطا با ادمین تماس بگیرید)"
     )
     ctx = build_prompt_context(
         mem,
@@ -1105,7 +1105,22 @@ async def cb_rec_skip_courses(callback: CallbackQuery) -> None:
         update_working_state(mem, step="awaiting_rec_activities")
         await db.commit()
         lang = mem.lang
-    await callback.message.edit_text(t("ask_rec_activities", lang))
+    await callback.message.edit_text(t("ask_rec_activities", lang), reply_markup=skip_keyboard(lang, "rec:skip_activities"))
+
+
+@dp.callback_query(F.data == "rec:skip_activities")
+async def cb_rec_skip_activities(callback: CallbackQuery) -> None:
+    await callback.answer()
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        bank.rec_inputs.research_or_ta_activities = ""
+        upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+        update_working_state(mem, step="awaiting_rec_email")
+        await db.commit()
+        lang = mem.lang
+    await callback.message.edit_text(t("ask_rec_email", lang), reply_markup=rec_email_keyboard(lang))
 
 
 @dp.callback_query(F.data == "rec:find_email")
@@ -1195,9 +1210,9 @@ async def _finalize_recommendation(
 ) -> None:
     bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
     status_msg = await message.answer(
-        "📨 Fetching home university letterhead & drafting letter... (this may take a few seconds; check logs if it stalls)"
+        "📨 Fetching home university letterhead & drafting letter... (this may take a few seconds; contact admin if it stalls)"
         if lang == "en"
-        else "📨 در حال دریافت سربرگ دانشگاه مبدا و نگارش توصیه‌نامه... (ممکن است چند ثانیه طول بکشد؛ در صورت خطا لاگ‌ها را بررسی کنید)"
+        else "📨 در حال دریافت سربرگ دانشگاه مبدا و نگارش توصیه‌نامه... (ممکن است چند ثانیه طول بکشد؛ در صورت خطا با ادمین تماس بگیرید)"
     )
     home_uni = bank.rec_inputs.department or (bank.education[0].university if bank.education else "")
     home_logo: str | None = None
@@ -1219,32 +1234,23 @@ async def _finalize_recommendation(
         uni_phone = header.phone or ""
     letterhead = " | ".join(p for p in [uni_name, uni_location, uni_domain] if p) or home_uni
 
-    ctx = build_prompt_context(
-        mem,
-        [
-            "identity",
-            "education",
-            "ta_experience",
-            "research_experience",
-            "work_experience",
-            "projects",
-            "publications",
-            "awards",
-            "skills",
-            "rec_inputs",
-            "sop_themes_summary",
-        ],
-    )
-    if mem.target_university:
-        cache_key = make_cache_key(mem.target_country or "", mem.target_university, mem.target_degrees or [])
-        uk = (await db.execute(select(UniversityKnowledge).where(UniversityKnowledge.cache_key == cache_key))).scalar_one_or_none()
-        if uk:
-            target_priorities = {
-                "target_program": ", ".join(mem.target_degrees or []),
-                "courses_and_topics_valued": (uk.courses or [])[:12],
-                "labs_and_priorities": ((uk.labs or [])[:5] + (uk.priorities or [])[:8]),
-            }
-            ctx += f"\nTARGET_PROGRAM_PRIORITIES:\n{json.dumps(target_priorities, ensure_ascii=False)}"
+    if not bank.rec_inputs.professor_title and bank.rec_inputs.professor_name:
+        auto_cands = await lookup_professor_candidates(
+            bank.rec_inputs.professor_name, uni_name, uni_domain=uni_domain, user_id=user_id
+        )
+        if auto_cands:
+            c0 = auto_cands[0]
+            if c0.full_name_en:
+                bank.rec_inputs.professor_name = c0.full_name_en
+            rank_dept = ", ".join(p for p in [c0.academic_rank_en, c0.department_en] if p)
+            if rank_dept:
+                bank.rec_inputs.professor_title = rank_dept
+            if c0.email and not bank.rec_inputs.professor_email:
+                bank.rec_inputs.professor_email = c0.email
+            upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+            await db.commit()
+
+    ctx = build_prompt_context(mem, ["identity", "education", "rec_inputs"])
     meta = {
         "letterhead": letterhead,
         "uni_name": uni_name,
@@ -1609,12 +1615,12 @@ async def handle_text_step(message: Message) -> None:
             upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
             update_working_state(mem, step="awaiting_rec_activities")
             await db.commit()
-            await message.answer(t("ask_rec_activities", lang))
+            await message.answer(t("ask_rec_activities", lang), reply_markup=skip_keyboard(lang, "rec:skip_activities"))
             return
 
         if step == "awaiting_rec_activities":
             bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
-            bank.rec_inputs.research_or_ta_activities = val.cleaned_value
+            bank.rec_inputs.research_or_ta_activities = "" if val.is_negative_skip else val.cleaned_value
             upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
             update_working_state(mem, step="awaiting_rec_email")
             await db.commit()

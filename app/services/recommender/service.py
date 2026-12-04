@@ -1,3 +1,5 @@
+import re
+
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
@@ -48,7 +50,9 @@ async def generate_recommendation_document(
         if out.professor_name_en:
             final_meta["name"] = out.professor_name_en
         if out.professor_title_en:
-            final_meta["contact"] = out.professor_title_en
+            cleaned_title = re.sub(r"\s*\((?:academic\s+rank\s+)?not\s+provided\)", "", out.professor_title_en, flags=re.IGNORECASE).strip(" ,-")
+            if cleaned_title and "not provided" not in cleaned_title.lower() and "unknown" not in cleaned_title.lower():
+                final_meta["contact"] = cleaned_title
         draft = SectionedDraft(sections=out.sections)
 
     editor, stats = materialize_through_doc_editor(draft, final_meta)

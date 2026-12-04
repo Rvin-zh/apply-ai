@@ -24,7 +24,9 @@ _PERSIAN_RANK_MAP = [
 
 _ENGLISH_RANK_MAP = [
     ("assistant professor", "Assistant Professor"),
+    ("assistantprofessor", "Assistant Professor"),
     ("associate professor", "Associate Professor"),
+    ("associateprofessor", "Associate Professor"),
     ("full professor", "Full Professor"),
     ("lecturer", "Lecturer"),
     ("instructor", "Instructor"),
@@ -112,6 +114,23 @@ def _detect_rank_deterministic(text: str) -> str:
     return ""
 
 
+async def _enrich_from_profile_page(url: str, uni_domain: str = "") -> tuple[str, str]:
+    """Fetch a faculty profile page HTML and extract exact rank and personal email if present."""
+    if not url or not url.startswith("http"):
+        return "", ""
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, verify=False) as client:
+            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200:
+                text = re.sub(r"<[^>]+>", " ", r.text)
+                rank = _detect_rank_deterministic(text)
+                email = _extract_email_from_text_or_url(text, url, uni_domain)
+                return rank, email
+    except Exception:
+        pass
+    return "", ""
+
+
 async def lookup_professor_candidates(
     prof_name: str,
     university: str,
@@ -120,8 +139,9 @@ async def lookup_professor_candidates(
 ) -> list[ProfessorCandidate]:
     """Search faculty profiles and extract up to 3 candidates with exact academic rank, department, and email."""
     router = MultiSearchRouter()
-    q1 = f"{prof_name} {university}".strip()
-    q2 = f"{prof_name} {uni_domain}".strip() if uni_domain else f"{prof_name} {university} faculty"
+    clean_name = re.sub(r"^(?:Dr\.?|Prof\.?)\s+", "", prof_name, flags=re.IGNORECASE).strip() or prof_name
+    q1 = f"{clean_name} {university}".strip()
+    q2 = f"{clean_name} {uni_domain}".strip() if uni_domain else f"{clean_name} {university} faculty"
 
     res1, res2 = await asyncio.gather(
         router.search(q1, max_results=4),
@@ -181,6 +201,12 @@ async def lookup_professor_candidates(
                     c.email = best_hit_email
                 elif not _is_personal_faculty_email(c.email, uni_domain=uni_domain):
                     c.email = _extract_email_from_text_or_url("", c.source_url, uni_domain)
+                if (not c.academic_rank_en or not c.email or "." not in c.email.split("@", 1)[0]) and c.source_url:
+                    page_rank, page_email = await _enrich_from_profile_page(c.source_url, uni_domain=uni_domain)
+                    if page_rank and not c.academic_rank_en:
+                        c.academic_rank_en = page_rank
+                    if page_email and ("." in page_email.split("@", 1)[0] or not c.email):
+                        c.email = page_email
             if cands:
                 return cands[:3]
         except Exception:
