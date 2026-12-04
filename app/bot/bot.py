@@ -20,7 +20,7 @@ from app.core.logging import logger
 from app.db.models import UniversityKnowledge, UserMemory
 from app.db.session import async_session_factory, init_db
 from app.i18n import t
-from app.schemas.facts import EducationEntry, VerifiedFactBank
+from app.schemas.facts import EducationEntry, RecommendationInputs, VerifiedFactBank
 from app.services.cv.enhancer import apply_cv_improvements, generate_structured_cv_layout, translate_ta_to_english, translate_volunteer_to_english
 from app.services.cv.parser import parse_cv_deterministic
 from app.services.drafting.validator import validate_step_answer
@@ -396,6 +396,8 @@ async def cmd_new_rec(message: Message) -> None:
             return
         raw_uni = bank.education[0].university if bank.education else ""
         home_uni = _extract_clean_uni(raw_uni) if raw_uni else ""
+        bank.rec_inputs = RecommendationInputs()
+        upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
         update_working_state(mem, step="awaiting_rec_uni")
         await db.commit()
     if home_uni:
@@ -1006,6 +1008,8 @@ async def cb_start_rec(callback: CallbackQuery) -> None:
         if home_uni and bank.education:
             bank.education[0].university = home_uni
             upsert_fact_slice(mem, "education", bank.education)
+        bank.rec_inputs = RecommendationInputs()
+        upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
         update_working_state(mem, step="awaiting_rec_uni")
         await db.commit()
         lang = mem.lang
@@ -1575,6 +1579,8 @@ async def handle_text_step(message: Message) -> None:
         if step == "awaiting_rec_prof":
             bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
             bank.rec_inputs.professor_name = val.cleaned_value
+            bank.rec_inputs.professor_title = ""
+            bank.rec_inputs.professor_email = ""
             upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
             await db.commit()
 
