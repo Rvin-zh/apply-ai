@@ -10,6 +10,7 @@
   "ask_degrees": "<b>Target Setup (4/4) — Study Preference</b>\nWhat field or degree area are you interested in?\n<i>Please type and send your message (example: Artificial Intelligence, Computer Science, Data Science).</i>",
   "searching_programs": "🔍 Searching degree programmes at <b>{university}</b> matching <i>{pref}</i>...",
   "pick_program": "🎓 <b>Select 1 Programme</b> at <b>{university}</b>:",
+  "ask_research_focus": "🔬 <b>Research &amp; Career Focus (Optional)</b>\nWithin <b>{program}</b>, what specific field or topic do you want to work or research on?\n<i>Please type and send your message or tap Skip (example: LLM Evaluation, RAG Systems, Computer Vision, Distributed Systems).</i>",
   "researching": "🔍 Researching <b>{university}</b> courses, labs, professors, programme requirements, and official logo...\n⏳ <i>Please wait until this finishes and do not send messages.</i>",
   "research_done": "✅ Found <b>{courses}</b> courses, <b>{labs}</b> labs, and <b>{professors}</b> professors for <b>{university}</b>.",
   "ask_has_cv": "<b>CV Setup</b>\nDo you already have a CV (PDF or DOCX)?",

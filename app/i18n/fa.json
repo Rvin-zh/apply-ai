@@ -10,6 +10,7 @@
   "ask_degrees": "<b>تنظیم هدف (۴ از ۴) — گرایش یا علاقه تحصیلی</b>\nبه چه حوزه‌ای علاقه دارید؟ (حداکثر ۳ کلیدواژه)\n<i>لطفاً پاسخ خود را تایپ و ارسال کنید (مثال: Artificial Intelligence, Computer Science).</i>",
   "searching_programs": "🔍 در حال جست‌وجوی رشته‌های تحصیلی <b>{university}</b> مرتبط با <i>{pref}</i>...",
   "pick_program": "🎓 <b>فقط ۱ رشته</b> را در <b>{university}</b> انتخاب کنید:",
+  "ask_research_focus": "🔬 <b>تمرکز پژوهشی و کاری (اختیاری)</b>\nدر برنامه <b>{program}</b>، دقیقاً روی چه حوزه‌ای می‌خواهید کار یا پژوهش کنید؟\n<i>لطفاً پاسخ خود را تایپ و ارسال کنید یا رد شوید (مثال: LLM Evaluation, RAG Systems, Computer Vision, Distributed Systems).</i>",
   "researching": "🔍 در حال جست‌وجوی دروس، آزمایشگاه‌ها، اساتید، شرایط برنامه و لوگوی رسمی <b>{university}</b>...\n⏳ <i>لطفاً تا پایان پردازش صبر کنید و در این مدت پیامی ارسال نکنید.</i>",
   "research_done": "✅ برای <b>{university}</b> موارد زیر پیدا شد:\n• <b>{courses}</b> درس\n• <b>{labs}</b> آزمایشگاه\n• <b>{professors}</b> استاد",
   "ask_has_cv": "<b>مرحله رزومه (CV)</b>\nآیا از قبل فایل رزومه (PDF یا DOCX) دارید؟",

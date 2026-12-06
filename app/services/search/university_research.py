@@ -92,6 +92,7 @@ async def research_university_profile(
     degrees: list[str],
     router: MultiSearchRouter | None = None,
     openalex: OpenAlexBackend | None = None,
+    focus_topic: str = "",
 ) -> UniversityKnowledge:
     """
     Single-flight cached university + degree profile builder:
@@ -117,9 +118,11 @@ async def research_university_profile(
 
         topic_raw = " ".join(degrees[:2])
         topic = topic_raw if topic_raw.isascii() and topic_raw.strip() else "computer science"
-        oa_task = openalex.search_authors_and_works(university, topic, max_results=6)
-        web_task = router.search(f"{university} {topic} curriculum courses", max_results=6)
-        lab_task = router.search(f"{university} {topic} research labs professors", max_results=6)
+        search_focus = focus_topic.strip() if focus_topic and focus_topic.strip().isascii() else ""
+        oa_topic = f"{topic} {search_focus}".strip() if search_focus else topic
+        oa_task = openalex.search_authors_and_works(university, oa_topic, max_results=6)
+        web_task = router.search(f"{university} {oa_topic} curriculum courses", max_results=6)
+        lab_task = router.search(f"{university} {oa_topic} research labs professors", max_results=6)
         req_task = router.search(f"{university} {topic} admission requirements GPA ECTS language", max_results=6)
         doc_req_task = router.search(f"{university} {topic} statement of purpose motivation letter CV requirements", max_results=6)
 

@@ -735,24 +735,33 @@ async def cb_set_degree_level(callback: CallbackQuery) -> None:
     await callback.message.edit_text(t("ask_country", lang))
 
 
-@dp.callback_query(F.data.startswith("prog:"))
-async def cb_pick_program(callback: CallbackQuery) -> None:
-    await callback.answer("⏳ Please wait...", show_alert=False)
-    idx = int(callback.data.split(":", 1)[1])
-    user_id = str(callback.from_user.id)
-    async with async_session_factory() as db:
-        mem = await get_or_create_memory(db, user_id)
-        lang = mem.lang
-        candidates = list(mem.target_degrees or [])
-        chosen = candidates[idx] if 0 <= idx < len(candidates) else (candidates[0] if candidates else "MSc Computer Science")
-        mem.target_degrees = [chosen]
-        update_working_state(mem, step="ask_has_cv", turn_summary=f"Program={chosen}")
-        await db.commit()
+async def _run_programme_research_and_continue(
+    db: AsyncSession,
+    mem: UserMemory,
+    target_msg: Message,
+    focus_topic: str = "",
+    edit: bool = False,
+) -> None:
+    lang = mem.lang
+    chosen = (mem.target_degrees or ["MSc Computer Science"])[0]
+    if focus_topic:
+        mem.user_rules = [r for r in (mem.user_rules or []) if not r.startswith("focus_topic=")] + [f"focus_topic={focus_topic}"]
+    update_working_state(mem, step="ask_has_cv", turn_summary=f"Program={chosen}")
+    await db.commit()
 
-        await callback.message.edit_text(t("researching", lang, university=mem.target_university))
-        uni = await research_university_profile(db, mem.target_country or "EU", mem.target_university, [chosen])
+    wait_txt = t("researching", lang, university=mem.target_university)
+    status_msg = await (target_msg.edit_text(wait_txt) if edit else target_msg.answer(wait_txt))
+    uni = await research_university_profile(
+        db,
+        mem.target_country or "EU",
+        mem.target_university,
+        [chosen],
+        focus_topic=focus_topic,
+    )
 
-    lines = [f"🎓 <b>{chosen}</b>"]
+    lines = [f"🎓 <b>{html.escape(chosen)}</b>"]
+    if focus_topic:
+        lines.append(f"🔬 <b>{html.escape(focus_topic)}</b>")
     if uni.labs:
         lines.append(f"• <b>{len(uni.labs)}</b> " + ("آزمایشگاه و مقاله" if lang == "fa" else "labs & papers"))
     if uni.professors:
@@ -765,10 +774,39 @@ async def cb_pick_program(callback: CallbackQuery) -> None:
         for item in req_items[:4]:
             lines.append(f"  • {html.escape(str(item)[:140])}")
 
-    await callback.message.edit_text(
+    await status_msg.edit_text(
         "\n".join(lines) + "\n\n" + t("ask_has_cv", lang),
         reply_markup=has_cv_keyboard(lang),
     )
+
+
+@dp.callback_query(F.data.startswith("prog:"))
+async def cb_pick_program(callback: CallbackQuery) -> None:
+    await callback.answer()
+    idx = int(callback.data.split(":", 1)[1])
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        candidates = list(mem.target_degrees or [])
+        chosen = candidates[idx] if 0 <= idx < len(candidates) else (candidates[0] if candidates else "MSc Computer Science")
+        mem.target_degrees = [chosen]
+        update_working_state(mem, step="awaiting_research_focus", turn_summary=f"Program={chosen}")
+        await db.commit()
+
+    await callback.message.edit_text(
+        t("ask_research_focus", lang, program=html.escape(chosen)),
+        reply_markup=skip_keyboard(lang, "focus:skip"),
+    )
+
+
+@dp.callback_query(F.data == "focus:skip")
+async def cb_skip_research_focus(callback: CallbackQuery) -> None:
+    await callback.answer("⏳ Please wait...", show_alert=False)
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        await _run_programme_research_and_continue(db, mem, callback.message, focus_topic="", edit=True)
 
 
 @dp.callback_query(F.data.startswith("cv_flow:"))
@@ -1779,6 +1817,11 @@ async def handle_text_step(message: Message) -> None:
                 inline_keyboard=[[InlineKeyboardButton(text=f"🎓 {prog}", callback_data=f"prog:{i}")] for i, prog in enumerate(programs)]
             )
             await status_msg.edit_text(t("pick_program", lang, university=mem.target_university), reply_markup=kb)
+            return
+
+        if step == "awaiting_research_focus":
+            focus = "" if val.is_negative_skip else val.cleaned_value
+            await _run_programme_research_and_continue(db, mem, message, focus_topic=focus, edit=False)
             return
 
         if step == "awaiting_scratch_identity":
