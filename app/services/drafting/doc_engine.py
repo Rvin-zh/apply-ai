@@ -190,6 +190,18 @@ def attach_doc_editor_tools(agent) -> None:
             return f"ERROR: {exc}"
 
     @agent.tool
+    def add_paragraph(ctx: RunContext[InProcessDocEditor], section: str, sentences: list[str]) -> str:
+        """Add multiple single sentences to a section in one call. Returns added indices or validation errors."""
+        added: list[str] = []
+        for s in sentences:
+            try:
+                idx = ctx.deps.add_sentence(section, s)
+                added.append(f"{section}[{idx}]")
+            except Exception as exc:
+                added.append(f"ERR({exc})")
+        return ", ".join(added)
+
+    @agent.tool
     def edit_sentence(ctx: RunContext[InProcessDocEditor], section: str, index: int, new_sentence: str) -> str:
         """Edit a sentence in-place (must be a single sentence and change >= 2 words)."""
         try:

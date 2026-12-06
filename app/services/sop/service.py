@@ -1,5 +1,6 @@
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
+from pydantic_ai.usage import UsageLimits
 
 from app.core.config import settings
 from app.core.cost_control import cost_tracker
@@ -70,9 +71,10 @@ async def generate_sop_document(
 
     agent = create_sop_agent(model_name)
     res = await agent.run(
-        f"Draft and polish a 480-560 word 1-page SOP using the doc_editor tools (`add_sentence`, `get_stats`, `edit_sentence`).\n"
+        f"Draft and polish a 480-560 word 1-page SOP using the doc_editor tools (`add_paragraph`, `get_stats`, `edit_sentence`).\n"
         f"{prompt_context}{plan_text}",
         deps=editor,
+        usage_limits=UsageLimits(request_limit=80),
     )
     u = res.usage
     cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)

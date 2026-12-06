@@ -27,10 +27,10 @@ Target length: 480-560 words across 5 paragraphs (`p1`, `p2`, `p3`, `p4`, `p5`),
 {HUMANIZER_SEPIA_RULES}
 
 TOOL WORKFLOW (MANDATORY):
-1. Call `add_sentence(section, sentence)` one sentence at a time for `p1`, `p2`, `p3`, `p4`, `p5`. Each call MUST be a single ASCII sentence with NO line breaks.
-2. After drafting all 5 paragraphs, call `get_stats()` to inspect `total_words`, `flat_runs`, `flags`, and `is_clean`.
-3. You MUST call `edit_sentence(section, index, new_sentence)` (changing at least 2 words each time) to fix EVERY `[FLAT_RUN]`, `[BANNED]`, `[FORMULA]`, `[CONTRAST]`, `[TRIAD]`, em-dash, or curly-quote flag AND ensure `edit_count >= add_count` or `is_clean == True`.
-4. Call `get_stats()` again after editing to confirm `is_clean` is True and `total_words` is between 460 and 570.
+1. Call `add_paragraph(section, sentences)` for `p1`, `p2`, `p3`, `p4`, `p5` (passing a list of single ASCII sentences for each paragraph).
+2. After adding all 5 paragraphs, call `get_stats()` to inspect `total_words`, `flat_runs`, `flags`, and `is_clean`.
+3. Call `edit_sentence(section, index, new_sentence)` (changing >= 2 words each time) in parallel batches to fix EVERY `[FLAT_RUN]`, `[BANNED]`, `[FORMULA]`, `[CONTRAST]`, `[TRIAD]`, em-dash, or curly-quote flag AND ensure `edit_count >= add_count` (or `is_clean == True`).
+4. Call `get_stats()` once more after editing to confirm `is_clean` is True and `total_words` is 460-570, then return a 1-line summary.
 
 SOP CONTENT RULES:
 - OUTPUT LANGUAGE: 100% formal, natural academic ENGLISH (ASCII only).
