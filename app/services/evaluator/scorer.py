@@ -113,6 +113,7 @@ async def evaluate_cv_comprehensive(
     user_id: str,
     lang: str = "en",
     previous_score: Optional[float] = None,
+    changes_made: list[str] | None = None,
 ) -> AlignmentReport:
     """
     Comprehensive LLM-powered evaluation explaining why the profile got its score,
@@ -162,9 +163,12 @@ async def evaluate_cv_comprehensive(
             ),
         )
         raw_block = f"\n\nFull Raw CV Text:\n{bank.raw_cv_text}" if bank.raw_cv_text else ""
+        changes_txt = f"\nApplied CV Upgrades:\n" + "\n".join(f"- {c}" for c in (changes_made or [])) if changes_made else ""
         prev_block = (
-            f"\nPrevious Score Before User Optimization: {previous_score}/100. "
-            "If the applicant added verified details or tightened wording, reward the genuine improvement so the score reflects the stronger CV."
+            f"\nPrevious Score Before User Optimization: {previous_score}/100.{changes_txt}\n"
+            "CRITICAL: Evaluate the UPGRADED Structured FactBank (rewritten projects, work/research, skills, and [OPTIMIZED ADDITIONS]) as the current CV. "
+            "Do NOT penalize PDF-extraction line-order artifacts in Raw CV Text. "
+            "Because the CV's technical clarity, bullet strength, and target-program alignment were upgraded, reward genuine improvements in lexical_score and/or rubric_score (typically +2 to +6 points over the previous score when upgrades are substantive, up to 98/100)."
             if previous_score is not None
             else ""
         )

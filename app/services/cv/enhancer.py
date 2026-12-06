@@ -98,8 +98,8 @@ async def apply_cv_improvements(
     lang: str = "en",
 ) -> tuple[VerifiedFactBank, list[str]]:
     """
-    Use gpt-6.1-terra to integrate user answers AND rewrite/tighten CV bullets
-    to directly address target university priorities, returning (updated_bank, changes_made).
+    Integrate user answers AND rewrite/tighten CV bullets to directly address
+    target university priorities, returning (updated_bank, changes_made).
     """
     model_name = settings.llm_reasoning_model if settings.openai_api_key else settings.llm_default_model
     cost_tracker.check_budget(user_id)
@@ -108,19 +108,24 @@ async def apply_cv_improvements(
         model_name,
         output_type=OptimizedCVRewrite,
         system_prompt=(
-            "You are an expert academic CV editor. Given the applicant's existing projects, work/research, "
+            "You are an expert academic CV editor. Given the applicant's full CV profile (education, projects, work/research, skills), "
             "the target university/degree, and the user's new Persian or English input:\n"
-            "1. Extract and translate any new verified facts (projects, metrics, TA/research details, awards, GPA) into crisp academic English.\n"
-            "2. Significantly upgrade existing project and work/research bullets using strong action verbs, clear technical depth, "
-            "and alignment with the target degree—removing redundant or low-signal filler.\n"
-            "3. NEVER invent metrics, dates, or publications.\n"
-            f"4. In changes_made: list 3-5 concise bullets in {changes_lang} summarizing exactly what you improved."
+            "1. Extract and translate any new verified facts (projects, metrics, TA/research details, awards, GPA, thesis details) into crisp academic English.\n"
+            "2. Significantly upgrade existing project and work/research bullets using strong engineering verbs, clear architectural/methodological depth, "
+            "and direct alignment with the target degree—removing redundant or low-signal filler.\n"
+            "3. NEVER invent metrics, dates, or publications, AND NEVER write negative meta-disclaimers (like 'no metrics reported' or 'results unclear') inside CV bullets.\n"
+            "4. Put all upgraded project descriptions in rewritten_projects, upgraded work/research in rewritten_work_or_research, and aligned keywords in refined_skills.\n"
+            f"5. In changes_made: list 3-5 concise bullets in {changes_lang} summarizing exactly what you improved."
         ),
     )
+    clean_raw = bank.raw_cv_text.split("\n[Q]:")[0].split("\n\n[OPTIMIZED ADDITIONS]:")[0][:3500]
     prompt = (
         f"Target: {target_uni} | {target_degrees or []}\n"
+        f"Education: {[e.model_dump() for e in bank.education]}\n"
+        f"Existing Skills: {bank.skills}\n"
         f"Existing Projects: {[p.model_dump() for p in bank.projects]}\n"
-        f"Existing Work/Research: {[w.model_dump() for w in bank.work_experience]}\n"
+        f"Existing Work/Research: {[w.model_dump() for w in [*bank.research_experience, *bank.work_experience]]}\n"
+        f"Base CV Context:\n{clean_raw}\n\n"
         f"User New Input:\n{user_reply}"
     )
     res = await agent.run(prompt)
@@ -141,11 +146,15 @@ async def apply_cv_improvements(
     if patch.rewritten_work_or_research:
         bank.work_experience = patch.rewritten_work_or_research[:8]
     if patch.refined_skills:
-        bank.skills = list(dict.fromkeys(patch.refined_skills))[:30]
+        bank.skills = list(dict.fromkeys([*bank.skills, *patch.refined_skills]))[:30]
     if patch.new_awards:
         bank.awards = list(dict.fromkeys([*bank.awards, *patch.new_awards]))[:10]
+    base_raw = bank.raw_cv_text.split("\n\n[OPTIMIZED ADDITIONS]:")[0]
+    base_raw = "\n".join(l for l in base_raw.splitlines() if not l.startswith("[Q]:") and not l.startswith("[A"))
     if patch.optimized_summary_notes:
-        bank.raw_cv_text = f"{bank.raw_cv_text[:6500]}\n\n[OPTIMIZED ADDITIONS]:\n{patch.optimized_summary_notes}"
+        bank.raw_cv_text = f"{base_raw[:6500]}\n\n[OPTIMIZED ADDITIONS]:\n{patch.optimized_summary_notes}"
+    else:
+        bank.raw_cv_text = base_raw[:6500]
     return bank, patch.changes_made
 
 

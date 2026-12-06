@@ -254,7 +254,14 @@ async def _send_score_card(
         uni = (await db.execute(select(UniversityKnowledge).where(UniversityKnowledge.cache_key == key))).scalar_one_or_none()
 
     prev = mem.last_alignment_score if is_improved else None
-    score = await evaluate_cv_comprehensive(bank, uni, user_id=mem.user_id, lang=mem.lang, previous_score=prev)
+    score = await evaluate_cv_comprehensive(
+        bank,
+        uni,
+        user_id=mem.user_id,
+        lang=mem.lang,
+        previous_score=prev,
+        changes_made=changes_made,
+    )
     mem.last_alignment_score = float(score.total_score)
     if score.improvement_questions:
         mem.pending_fields = score.improvement_questions
@@ -923,7 +930,8 @@ async def cb_improve_ai_fill(callback: CallbackQuery) -> None:
                 settings.llm_default_model,
                 system_prompt=(
                     f"Write a concise (1-2 sentence), realistic, understated, human-sounding English answer to the CV question, "
-                    f"grounded strictly in the applicant's existing CV facts. Do NOT invent metrics or publications, and follow:\n{HUMANIZER_SEPIA_RULES}"
+                    f"grounded strictly in the applicant's existing CV facts (clarify the architecture, tools, or verification method actually used). "
+                    f"Do NOT invent numbers, AND NEVER write negative disclaimers like 'no metrics were reported' or 'not specified'. Follow:\n{HUMANIZER_SEPIA_RULES}"
                 ),
             )
             res = await agent.run(f"Question: {current_q}\nExisting CV:\n{bank.raw_cv_text[:2500]}")
