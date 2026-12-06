@@ -1,16 +1,17 @@
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 from pypdf import PdfReader
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import A4, letter
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import HRFlowable, Image as RLImage, Paragraph, SimpleDocTemplate, Spacer
+from reportlab.platypus import HRFlowable, Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 FONT_FILES = {
     "Arial": "/System/Library/Fonts/Supplemental/Arial.ttf",
@@ -36,6 +37,22 @@ def register_ligature_safe_fonts() -> str:
     return "Helvetica"
 
 
+def _draw_page_chrome(canvas, doc, footer_label: str = "") -> None:
+    """Draw a deep-navy top accent stripe and subtle footer label on PDF pages."""
+    canvas.saveState()
+    w, h = doc.pagesize
+    canvas.setFillColor(colors.HexColor("#1E3A5F"))
+    canvas.rect(0, h - 3.5 * mm, w, 3.5 * mm, stroke=0, fill=1)
+    canvas.setFillColor(colors.HexColor("#3B82F6"))
+    canvas.rect(0, h - 4.2 * mm, w, 0.7 * mm, stroke=0, fill=1)
+    if footer_label:
+        font_name = register_ligature_safe_fonts()
+        canvas.setFont(font_name, 7.5)
+        canvas.setFillColor(colors.HexColor("#64748B"))
+        canvas.drawRightString(w - doc.rightMargin, 8 * mm, footer_label)
+    canvas.restoreState()
+
+
 def _build_document_pdf_once(
     doc_dict: dict,
     out_pdf: Path,
@@ -45,12 +62,16 @@ def _build_document_pdf_once(
 ) -> PDFVerificationResult:
     base_font = register_ligature_safe_fonts()
     bold_font = f"{base_font}-Bold"
+    italic_font = f"{base_font}-Italic"
+    if italic_font not in pdfmetrics.getRegisteredFontNames():
+        italic_font = base_font
     meta = doc_dict.get("metadata", {})
     sections = doc_dict.get("sections", {})
     section_order = doc_dict.get("section_order", list(sections.keys()))
 
     lr_margin = (15 if compact else 18) * mm
     tb_margin = (12 if compact else 15) * mm
+    avail_w = pagesize[0] - 2 * lr_margin
     pdf = SimpleDocTemplate(
         str(out_pdf),
         pagesize=pagesize,
@@ -67,14 +88,15 @@ def _build_document_pdf_once(
     accent = colors.HexColor("#1E3A5F")
     rule_subtle = colors.HexColor("#CBD5E1")
 
-    body_fs = 8.9 if compact else 9.5
-    body_lead = 11.6 if compact else 12.8
-    s_name = ParagraphStyle("Name", fontName=bold_font, fontSize=14.5 if compact else 15.5, leading=18, textColor=accent, spaceAfter=2)
-    s_contact = ParagraphStyle("Contact", fontName=base_font, fontSize=8.5 if compact else 9.0, leading=11.5, textColor=muted, spaceAfter=5)
-    s_title = ParagraphStyle("Title", fontName=bold_font, fontSize=10.8 if compact else 11.5, leading=14, textColor=ink, spaceBefore=2, spaceAfter=4)
-    s_recipient = ParagraphStyle("Recipient", fontName=base_font, fontSize=9.0 if compact else 9.4, leading=12, textColor=muted, spaceAfter=6)
+    body_fs = 9.0 if compact else 9.8
+    body_lead = 12.0 if compact else 13.8
+    s_name = ParagraphStyle("Name", fontName=bold_font, fontSize=14.5 if compact else 16.0, leading=18.5, textColor=accent, spaceAfter=1.5)
+    s_date = ParagraphStyle("Date", fontName=base_font, fontSize=8.5 if compact else 9.0, leading=12, textColor=muted, alignment=TA_RIGHT)
+    s_contact = ParagraphStyle("Contact", fontName=base_font, fontSize=8.3 if compact else 8.9, leading=11.5, textColor=muted, spaceAfter=4)
+    s_title = ParagraphStyle("Title", fontName=bold_font, fontSize=10.5 if compact else 11.2, leading=14, textColor=ink)
+    s_recipient = ParagraphStyle("Recipient", fontName=italic_font, fontSize=9.0 if compact else 9.5, leading=12.5, textColor=muted, spaceBefore=2, spaceAfter=6)
     s_sec = ParagraphStyle("SecHead", fontName=bold_font, fontSize=9.5 if compact else 10, leading=12.5, textColor=accent, spaceBefore=5 if compact else 7, spaceAfter=2.5, keepWithNext=True)
-    s_body = ParagraphStyle("Body", fontName=base_font, fontSize=body_fs, leading=body_lead, textColor=ink, alignment=TA_JUSTIFY, spaceAfter=3.6 if compact else 4.8)
+    s_body = ParagraphStyle("Body", fontName=base_font, fontSize=body_fs, leading=body_lead, textColor=ink, alignment=TA_JUSTIFY, spaceAfter=4.5 if compact else 6.0)
     s_sal = ParagraphStyle("Salutation", fontName=bold_font, fontSize=body_fs, leading=body_lead, textColor=ink, spaceAfter=4.0 if compact else 5.5)
 
     story: list = []
@@ -84,14 +106,48 @@ def _build_document_pdf_once(
 
     if meta.get("letterhead"):
         story.append(Paragraph(escape(meta["letterhead"]), s_contact))
+
+    doc_date = (meta.get("date") or date.today().strftime("%B %d, %Y")).strip()
     if meta.get("name"):
-        story.append(Paragraph(escape(meta["name"]), s_name))
+        hdr_tbl = Table(
+            [[Paragraph(escape(meta["name"]), s_name), Paragraph(escape(doc_date), s_date)]],
+            colWidths=[avail_w * 0.72, avail_w * 0.28],
+        )
+        hdr_tbl.setStyle(
+            TableStyle(
+                [
+                    ("VALIGN", (0, 0), (-1, -1), "BOTTOM"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                    ("TOPPADDING", (0, 0), (-1, -1), 0),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+                ]
+            )
+        )
+        story.append(hdr_tbl)
     if meta.get("contact"):
         story.append(Paragraph(escape(meta["contact"]), s_contact))
-    story.append(HRFlowable(width="100%", thickness=1.1, color=accent, spaceAfter=6 if compact else 8))
+    story.append(HRFlowable(width="100%", thickness=1.1, color=accent, spaceAfter=5 if compact else 7))
 
     if meta.get("title"):
-        story.append(Paragraph(escape(meta["title"]), s_title))
+        title_box = Table(
+            [[Paragraph(escape(meta["title"]), s_title)]],
+            colWidths=[avail_w],
+        )
+        title_box.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+                    ("LINEBEFORE", (0, 0), (0, -1), 2.5, accent),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ]
+            )
+        )
+        story.append(title_box)
+        story.append(Spacer(1, 4 if compact else 6))
     if meta.get("recipient"):
         story.append(Paragraph(escape(meta["recipient"]), s_recipient))
     if meta.get("salutation"):
@@ -104,23 +160,28 @@ def _build_document_pdf_once(
         if not items:
             continue
         if sec in section_titles:
-            story.append(Paragraph(escape(section_titles[sec]), s_sec))
-            story.append(HRFlowable(width="100%", thickness=0.5, color=rule_subtle, spaceAfter=2.5))
+            story.append(Paragraph(escape(section_titles[sec].upper()), s_sec))
+            story.append(HRFlowable(width="100%", thickness=0.6, color=rule_subtle, spaceAfter=2.5))
         if is_bulleted:
             for item in items:
                 clean_item = item.lstrip("•·▪▸►-* ").strip()
                 if clean_item:
-                    story.append(Paragraph(f"• {escape(clean_item)}", s_body))
+                    story.append(Paragraph(f'<font color="#1E3A5F">&#9642;</font>  {escape(clean_item)}', s_body))
         else:
             story.append(Paragraph(escape(" ".join(items)), s_body))
 
     if meta.get("signoff"):
-        story.append(Spacer(1, 4))
+        story.append(Spacer(1, 5))
         story.append(Paragraph(escape(meta["signoff"]), s_sal))
     if meta.get("signature"):
+        story.append(Spacer(1, 8))
         story.append(Paragraph(f"<b>{escape(meta['signature'])}</b>", s_sal))
+        if meta.get("prof_email"):
+            story.append(Paragraph(escape(meta["prof_email"]), s_contact))
 
-    pdf.build(story)
+    footer = f"{meta.get('name', 'Applicant')}  |  {meta.get('title', '')}".strip(" |")
+    on_page = lambda c, d: _draw_page_chrome(c, d, footer_label=footer[:90])
+    pdf.build(story, onFirstPage=on_page, onLaterPages=on_page)
     return verify_pdf_ligatures(out_pdf)
 
 
@@ -164,6 +225,7 @@ def _build_academic_cv_once(
 
     lr_margin = (12 if compact else 15) * mm
     tb_margin = (10 if compact else 13) * mm
+    avail_w = pagesize[0] - 2 * lr_margin
     pdf = SimpleDocTemplate(
         str(out_pdf),
         pagesize=pagesize,
@@ -178,19 +240,20 @@ def _build_academic_cv_once(
     ink = colors.HexColor("#0F172A")
     muted = colors.HexColor("#475569")
     accent = colors.HexColor("#1E3A5F")
-    rule_color = colors.HexColor("#CBD5E1")
+    rule_color = colors.HexColor("#1E3A5F")
 
-    s_name = ParagraphStyle("CVName", fontName=bold_font, fontSize=15.0 if compact else 16.0, leading=17.5 if compact else 18.5, textColor=accent, alignment=TA_CENTER, spaceAfter=2.0)
+    s_name = ParagraphStyle("CVName", fontName=bold_font, fontSize=16.0 if compact else 18.0, leading=19.0 if compact else 21.0, textColor=accent, alignment=TA_CENTER, spaceAfter=2.0)
     s_contact = ParagraphStyle("CVContact", fontName=base_font, fontSize=8.2 if compact else 8.7, leading=10.5 if compact else 11.4, textColor=muted, alignment=TA_CENTER, spaceAfter=4.0 if compact else 5.0)
-    s_section = ParagraphStyle("CVSection", fontName=bold_font, fontSize=9.2 if compact else 9.8, leading=11.0 if compact else 12.0, textColor=accent, spaceBefore=4.0 if compact else 5.5, spaceAfter=1.2 if compact else 1.8, keepWithNext=True)
-    s_entry_title = ParagraphStyle("CVEntryTitle", fontName=bold_font, fontSize=8.6 if compact else 9.2, leading=10.4 if compact else 11.5, textColor=ink, spaceBefore=1.6 if compact else 2.2, spaceAfter=0.4, keepWithNext=True)
-    s_entry_sub = ParagraphStyle("CVEntrySub", fontName=italic_font, fontSize=8.0 if compact else 8.5, leading=9.8 if compact else 10.8, textColor=muted, spaceAfter=1.0 if compact else 1.6, keepWithNext=True)
-    s_bullet = ParagraphStyle("CVBullet", fontName=base_font, fontSize=8.3 if compact else 9.0, leading=10.4 if compact else 11.5, textColor=ink, alignment=TA_LEFT, leftIndent=9, firstLineIndent=-9, spaceAfter=1.1 if compact else 1.6)
+    s_section = ParagraphStyle("CVSection", fontName=bold_font, fontSize=9.4 if compact else 10.0, leading=11.5 if compact else 12.2, textColor=accent, spaceBefore=5.0 if compact else 6.5, spaceAfter=1.2 if compact else 1.8, keepWithNext=True)
+    s_entry_title = ParagraphStyle("CVEntryTitle", fontName=bold_font, fontSize=8.8 if compact else 9.4, leading=10.6 if compact else 11.6, textColor=ink, spaceBefore=2.0 if compact else 2.8, spaceAfter=0.5, keepWithNext=True)
+    s_entry_sub = ParagraphStyle("CVEntrySub", fontName=italic_font, fontSize=8.0 if compact else 8.6, leading=9.8 if compact else 10.8, textColor=muted, spaceAfter=1.2 if compact else 1.8, keepWithNext=True)
+    s_entry_right = ParagraphStyle("CVEntryRight", fontName=base_font, fontSize=8.0 if compact else 8.5, leading=9.8 if compact else 10.8, textColor=muted, alignment=TA_RIGHT)
+    s_bullet = ParagraphStyle("CVBullet", fontName=base_font, fontSize=8.4 if compact else 9.0, leading=10.6 if compact else 11.6, textColor=ink, alignment=TA_LEFT, leftIndent=10, firstLineIndent=-10, spaceAfter=1.2 if compact else 1.8)
 
     story: list = [
         Paragraph(escape(cv_data.get("name", "Applicant")), s_name),
         Paragraph(escape(cv_data.get("contact", "")), s_contact),
-        HRFlowable(width="100%", thickness=1.2, color=accent, spaceBefore=0, spaceAfter=3.0 if compact else 4.0),
+        HRFlowable(width="100%", thickness=1.4, color=accent, spaceBefore=0, spaceAfter=3.5 if compact else 4.5),
     ]
 
     for sec in cv_data.get("sections", []):
@@ -198,19 +261,41 @@ def _build_academic_cv_once(
         entries = sec.get("entries", [])
         if not title or not entries:
             continue
-        story.append(Paragraph(escape(title), s_section))
-        story.append(HRFlowable(width="100%", thickness=0.5, color=rule_color, spaceBefore=0, spaceAfter=1.4 if compact else 2.0))
+        story.append(Paragraph(escape(title.upper()), s_section))
+        story.append(HRFlowable(width="100%", thickness=0.75, color=rule_color, spaceBefore=0, spaceAfter=1.8 if compact else 2.4))
         for entry in entries:
             if entry.get("heading"):
                 story.append(Paragraph(escape(entry["heading"]), s_entry_title))
-            if entry.get("subheading"):
-                story.append(Paragraph(escape(entry["subheading"]), s_entry_sub))
+            sub = (entry.get("subheading") or "").strip()
+            if sub:
+                if "|" in sub:
+                    left_s, right_s = [p.strip() for p in sub.split("|", 1)]
+                    sub_tbl = Table(
+                        [[Paragraph(escape(left_s), s_entry_sub), Paragraph(escape(right_s), s_entry_right)]],
+                        colWidths=[avail_w * 0.72, avail_w * 0.28],
+                    )
+                    sub_tbl.setStyle(
+                        TableStyle(
+                            [
+                                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
+                            ]
+                        )
+                    )
+                    story.append(sub_tbl)
+                else:
+                    story.append(Paragraph(escape(sub), s_entry_sub))
             for b in entry.get("bullets", []):
                 clean_b = b.lstrip("•·▪▸►-* ").strip()
                 if clean_b:
-                    story.append(Paragraph(f"•  {_bold_prefix(clean_b)}", s_bullet))
+                    story.append(Paragraph(f'<font color="#1E3A5F">&#9642;</font>  {_bold_prefix(clean_b)}', s_bullet))
 
-    pdf.build(story)
+    cv_footer = f"{cv_data.get('name', 'Applicant')}  |  Curriculum Vitae"
+    on_cv_page = lambda c, d: _draw_page_chrome(c, d, footer_label=cv_footer[:90])
+    pdf.build(story, onFirstPage=on_cv_page, onLaterPages=on_cv_page)
     return verify_pdf_ligatures(out_pdf)
 
 
