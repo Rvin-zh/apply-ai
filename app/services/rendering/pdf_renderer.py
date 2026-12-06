@@ -100,34 +100,79 @@ def _build_document_pdf_once(
     s_sal = ParagraphStyle("Salutation", fontName=bold_font, fontSize=body_fs, leading=body_lead, textColor=ink, spaceAfter=4.0 if compact else 5.5)
 
     story: list = []
-    if logo_path and Path(logo_path).exists():
-        story.append(RLImage(logo_path, width=18 * mm, height=18 * mm))
-        story.append(Spacer(1, 4))
-
-    if meta.get("letterhead"):
-        story.append(Paragraph(escape(meta["letterhead"]), s_contact))
-
     doc_date = (meta.get("date") or date.today().strftime("%B %d, %Y")).strip()
-    if meta.get("name"):
-        hdr_tbl = Table(
-            [[Paragraph(escape(meta["name"]), s_name), Paragraph(escape(doc_date), s_date)]],
-            colWidths=[avail_w * 0.72, avail_w * 0.28],
-        )
-        hdr_tbl.setStyle(
+    has_uni_letterhead = bool(meta.get("uni_name") or meta.get("letterhead"))
+
+    if has_uni_letterhead:
+        uni_title = (meta.get("uni_name") or meta.get("letterhead") or "").strip().upper()
+        uni_sub_parts = [
+            p
+            for p in [
+                meta.get("contact", ""),
+                " | ".join(x for x in [meta.get("uni_address", ""), meta.get("uni_location", "")] if x),
+                " | ".join(
+                    x
+                    for x in [
+                        f"Postal Code: {meta['uni_postal_code']}" if meta.get("uni_postal_code") else "",
+                        f"Tel: {meta['uni_phone']}" if meta.get("uni_phone") else "",
+                        meta.get("uni_domain", ""),
+                    ]
+                    if x
+                ),
+            ]
+            if p
+        ]
+        s_uni = ParagraphStyle("UniHead", fontName=bold_font, fontSize=11.5 if compact else 12.5, leading=15, textColor=accent, spaceAfter=2)
+        s_uni_sub = ParagraphStyle("UniSub", fontName=base_font, fontSize=7.8 if compact else 8.3, leading=10.8, textColor=muted)
+        right_flow = [Paragraph(escape(uni_title), s_uni)]
+        for sp in uni_sub_parts:
+            right_flow.append(Paragraph(escape(sp), s_uni_sub))
+        if logo_path and Path(logo_path).exists():
+            lh_tbl = Table(
+                [[RLImage(logo_path, width=18 * mm, height=18 * mm), right_flow, Paragraph(escape(doc_date), s_date)]],
+                colWidths=[22 * mm, avail_w - 22 * mm - avail_w * 0.22, avail_w * 0.22],
+            )
+        else:
+            lh_tbl = Table(
+                [[right_flow, Paragraph(escape(doc_date), s_date)]],
+                colWidths=[avail_w * 0.76, avail_w * 0.24],
+            )
+        lh_tbl.setStyle(
             TableStyle(
                 [
-                    ("VALIGN", (0, 0), (-1, -1), "BOTTOM"),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
                     ("LEFTPADDING", (0, 0), (-1, -1), 0),
                     ("RIGHTPADDING", (0, 0), (-1, -1), 0),
                     ("TOPPADDING", (0, 0), (-1, -1), 0),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
                 ]
             )
         )
-        story.append(hdr_tbl)
-    if meta.get("contact"):
-        story.append(Paragraph(escape(meta["contact"]), s_contact))
-    story.append(HRFlowable(width="100%", thickness=1.1, color=accent, spaceAfter=5 if compact else 7))
+        story.append(lh_tbl)
+    else:
+        if logo_path and Path(logo_path).exists():
+            story.append(RLImage(logo_path, width=18 * mm, height=18 * mm))
+            story.append(Spacer(1, 4))
+        if meta.get("name"):
+            hdr_tbl = Table(
+                [[Paragraph(escape(meta["name"]), s_name), Paragraph(escape(doc_date), s_date)]],
+                colWidths=[avail_w * 0.72, avail_w * 0.28],
+            )
+            hdr_tbl.setStyle(
+                TableStyle(
+                    [
+                        ("VALIGN", (0, 0), (-1, -1), "BOTTOM"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                        ("TOPPADDING", (0, 0), (-1, -1), 0),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+                    ]
+                )
+            )
+            story.append(hdr_tbl)
+        if meta.get("contact"):
+            story.append(Paragraph(escape(meta["contact"]), s_contact))
+    story.append(HRFlowable(width="100%", thickness=1.2, color=accent, spaceAfter=5 if compact else 7))
 
     if meta.get("title"):
         title_box = Table(
