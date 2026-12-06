@@ -10,7 +10,18 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BotCommand,
+    BufferedInputFile,
+    CallbackQuery,
+    ErrorEvent,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    MenuButtonCommands,
+    Message,
+    ReplyKeyboardMarkup,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -322,20 +333,145 @@ def _menu_text(lang: str, has_cv: bool) -> str:
     return f"🏠 <b>ApplyAI Main Menu</b>\n{note}\n\nChoose an action below or use <code>/new_cv</code>, <code>/new_sop</code>, <code>/new_rec</code>:"
 
 
+def persistent_reply_keyboard(lang: str = "fa") -> ReplyKeyboardMarkup:
+    if lang == "en":
+        rows = [
+            [KeyboardButton(text="🏠 Main Menu"), KeyboardButton(text="🚀 Target Setup")],
+            [KeyboardButton(text="📄 New CV"), KeyboardButton(text="📊 My Status")],
+            [KeyboardButton(text="✍️ New SOP"), KeyboardButton(text="📨 New Recommendation")],
+        ]
+    else:
+        rows = [
+            [KeyboardButton(text="🏠 منوی اصلی"), KeyboardButton(text="🚀 تنظیم هدف")],
+            [KeyboardButton(text="📄 رزومه جدید"), KeyboardButton(text="📊 وضعیت من")],
+            [KeyboardButton(text="✍️ SOP جدید"), KeyboardButton(text="📨 توصیه‌نامه جدید")],
+        ]
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
+
+
 @dp.message(CommandStart())
 @dp.message(Command("menu"))
 async def cmd_start(message: Message) -> None:
     user_id = str(message.from_user.id)
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
+        if not mem.lang:
+            mem.lang = "fa"
+            await db.commit()
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
         has_cv = _user_has_cv(bank)
-        returning = has_cv or bool(mem.target_university) or mem.current_step != "start"
         lang = mem.lang
-    if returning:
-        await message.answer(_menu_text(lang, has_cv), reply_markup=main_menu_keyboard(lang))
+    await message.answer(_menu_text(lang, has_cv), reply_markup=main_menu_keyboard(lang))
+    kb_hint = "👇 از دکمه‌های سریع پایین یا منوی دستورات (/) استفاده کنید:" if lang == "fa" else "👇 Quick actions:"
+    await message.answer(kb_hint, reply_markup=persistent_reply_keyboard(lang))
+
+
+@dp.message(Command("setup"))
+async def cmd_setup(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        update_working_state(mem, step="awaiting_degree_level")
+        await db.commit()
+        lang = mem.lang
+    await message.answer(t("ask_degree_level", lang), reply_markup=degree_level_keyboard(lang))
+
+
+@dp.message(Command("score"))
+async def cmd_score(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        lang = mem.lang
+        if not _user_has_cv(bank):
+            update_working_state(mem, step="ask_has_cv")
+            await db.commit()
+            msg = (
+                "📄 برای امتیازدهی و بررسی رزومه ابتدا فایل رزومه خود را بفرستید یا از صفر بسازید:"
+                if lang == "fa"
+                else "📄 Please upload or build your CV first:"
+            )
+            await message.answer(msg, reply_markup=has_cv_keyboard(lang))
+            return
+        wait = await message.answer("⏳ در حال ارزیابی رزومه، لطفاً صبر کنید..." if lang == "fa" else "⏳ Evaluating your CV, please wait...")
+        await _send_score_card(db, mem, wait, edit=True)
+
+
+@dp.message(Command("improve"))
+async def cmd_improve(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        lang = mem.lang
+        if not _user_has_cv(bank):
+            update_working_state(mem, step="ask_has_cv")
+            await db.commit()
+            msg = "📄 ابتدا رزومه خود را آپلود کنید یا بسازید:" if lang == "fa" else "📄 Please upload or build your CV first:"
+            await message.answer(msg, reply_markup=has_cv_keyboard(lang))
+            return
+        personalized = list(mem.pending_fields or [])[:3]
+        if not personalized:
+            personalized = (
+                [
+                    "در قوی‌ترین پروژه خود دقیقاً چه بخشی را پیاده‌سازی کردید و نتیجه چه بود؟",
+                    "موضوع پایان‌نامه یا پروژه نهایی شما و دستاورد اصلی آن چیست؟",
+                    "در دروس تخصصی مرتبط با رشته هدف، بهترین نمرات شما کدام‌ها بودند؟",
+                ]
+                if lang == "fa"
+                else [
+                    "In your strongest project, what did you personally build and what was the outcome?",
+                    "What was your thesis or capstone project and its main result?",
+                    "Which core courses relevant to your target degree did you score highest in?",
+                ]
+            )
+        generic = (
+            [
+                "آیا مقاله علمی، گزارش فنی یا پروژه متن‌باز دیگری دارید که در رزومه نباشد؟",
+                "آیا جایزه، رتبه مسابقه یا گواهینامه تخصصی مهم دیگری دارید؟",
+                "آیا کار داوطلبانه، نمره زبان جدید یا نکته دیگری هست که بخواهید به رزومه اضافه شود؟",
+            ]
+            if lang == "fa"
+            else [
+                "Do you have any other papers, technical reports, or open-source projects not in your CV?",
+                "Do you have any other awards, competition ranks, or certificates to add?",
+                "Any volunteer work, updated language score, or anything else you want to add?",
+            ]
+        )
+        mem.pending_fields = [*personalized, *generic]
+        update_working_state(mem, step="awaiting_cv_improvements", turn_summary=f"q_total={len(mem.pending_fields)}")
+        await db.commit()
+        await _ask_next_improve_question(db, mem, message, edit=False)
+
+
+@dp.message(Command("status"))
+async def cmd_status(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        has_cv = _user_has_cv(bank)
+        lang = mem.lang
+    uni = mem.target_university or ("تنظیم نشده" if lang == "fa" else "Not set")
+    prog = ", ".join(mem.target_degrees or []) or ("تنظیم نشده" if lang == "fa" else "Not set")
+    if lang == "fa":
+        txt = (
+            f"📊 <b>وضعیت پروفایل شما</b>\n"
+            f"• <b>دانشگاه هدف:</b> {html.escape(uni)}\n"
+            f"• <b>رشته هدف:</b> {html.escape(prog)}\n"
+            f"• <b>رزومه (CV):</b> {'✅ ثبت شده' if has_cv else '❌ ثبت نشده'}\n"
+            f"• <b>SOP:</b> {'✅ پیش‌نویس شده' if bank.sop_themes_summary else '⏳ هنوز ساخته نشده'}"
+        )
     else:
-        await message.answer(t("welcome", "en"), reply_markup=language_keyboard())
+        txt = (
+            f"📊 <b>Your Profile Status</b>\n"
+            f"• <b>Target University:</b> {html.escape(uni)}\n"
+            f"• <b>Target Programme:</b> {html.escape(prog)}\n"
+            f"• <b>CV:</b> {'✅ Loaded' if has_cv else '❌ Not uploaded'}\n"
+            f"• <b>SOP:</b> {'✅ Drafted' if bank.sop_themes_summary else '⏳ Not drafted yet'}"
+        )
+    await message.answer(txt, reply_markup=main_menu_keyboard(lang))
 
 
 @dp.message(Command("lang"))
@@ -1366,6 +1502,36 @@ async def handle_cv_upload(message: Message, bot: Bot) -> None:
         await _send_score_card(db, mem, status_msg, edit=True)
 
 
+@dp.message(F.text.in_({"🏠 منوی اصلی", "🏠 Main Menu"}))
+async def quick_menu(message: Message) -> None:
+    await cmd_start(message)
+
+
+@dp.message(F.text.in_({"🚀 تنظیم هدف", "🚀 Target Setup"}))
+async def quick_setup(message: Message) -> None:
+    await cmd_setup(message)
+
+
+@dp.message(F.text.in_({"📄 رزومه جدید", "📄 New CV"}))
+async def quick_new_cv(message: Message) -> None:
+    await cmd_new_cv(message)
+
+
+@dp.message(F.text.in_({"📊 وضعیت من", "📊 My Status"}))
+async def quick_status(message: Message) -> None:
+    await cmd_status(message)
+
+
+@dp.message(F.text.in_({"✍️ SOP جدید", "✍️ New SOP"}))
+async def quick_new_sop(message: Message) -> None:
+    await cmd_new_sop(message)
+
+
+@dp.message(F.text.in_({"📨 توصیه‌نامه جدید", "📨 New Recommendation"}))
+async def quick_new_rec(message: Message) -> None:
+    await cmd_new_rec(message)
+
+
 @dp.message(F.text)
 async def handle_text_step(message: Message) -> None:
     user_id = str(message.from_user.id)
@@ -1653,7 +1819,7 @@ async def handle_text_step(message: Message) -> None:
             await _finalize_recommendation(message, mem, db, user_id, lang)
             return
 
-    await message.answer(t("welcome", "en"), reply_markup=language_keyboard())
+    await message.answer(_menu_text("fa", False), reply_markup=main_menu_keyboard("fa"))
 
 
 @dp.errors()
@@ -1662,7 +1828,7 @@ async def on_bot_error(event: ErrorEvent) -> None:
     msg = event.update.message or (event.update.callback_query.message if event.update.callback_query else None)
     if msg:
         try:
-            await msg.answer("⚠️ Something went wrong while processing that step. Please try again or send /start.")
+            await msg.answer("⚠️ خطایی هنگام پردازش این مرحله رخ داد. لطفاً دوباره تلاش کنید یا /start را بزنید.")
         except Exception:
             pass
 
@@ -1674,14 +1840,19 @@ async def main() -> None:
     bot = Bot(token=settings.telegram_bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     await bot.set_my_commands(
         [
-            BotCommand(command="start", description="Main Menu & Setup"),
-            BotCommand(command="menu", description="Show Main Menu"),
-            BotCommand(command="new_cv", description="Create or Upload a New CV"),
-            BotCommand(command="new_sop", description="Draft a New SOP (requires CV)"),
-            BotCommand(command="new_rec", description="Draft a New Recommendation Letter (requires CV)"),
-            BotCommand(command="lang", description="Switch Language (EN / FA)"),
+            BotCommand(command="start", description="منوی اصلی و شروع کار با ربات"),
+            BotCommand(command="menu", description="نمایش منوی اصلی و دکمه‌های سریع"),
+            BotCommand(command="setup", description="تنظیم مقطع، کشور، دانشگاه و رشته هدف"),
+            BotCommand(command="new_cv", description="ساخت یا آپلود رزومه جدید (CV)"),
+            BotCommand(command="score", description="ارزیابی و مشاهده امتیاز رزومه (از ۱۰۰)"),
+            BotCommand(command="improve", description="بهینه‌سازی مرحله‌ای رزومه"),
+            BotCommand(command="new_sop", description="نگارش انگیزه‌نامه حرفه‌ای (SOP)"),
+            BotCommand(command="new_rec", description="نگارش توصیه‌نامه استاد (فایل Word)"),
+            BotCommand(command="status", description="مشاهده وضعیت پروفایل و مدارک من"),
+            BotCommand(command="lang", description="تغییر زبان ربات (فارسی / English)"),
         ]
     )
+    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     await dp.start_polling(bot)
 
 

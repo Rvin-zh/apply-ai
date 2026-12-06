@@ -47,7 +47,7 @@ class UserMemory(Base):
     __tablename__ = "user_memories"
 
     user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    lang: Mapped[str] = mapped_column(String(8), default="en")  # en | fa
+    lang: Mapped[str] = mapped_column(String(8), default="fa")  # fa | en
     target_country: Mapped[str] = mapped_column(String(120), default="")
     target_university: Mapped[str] = mapped_column(String(255), default="")
     target_degrees: Mapped[list] = mapped_column(JSON, default=list)
