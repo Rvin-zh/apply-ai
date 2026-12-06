@@ -511,7 +511,11 @@ async def cmd_score(message: Message) -> None:
             )
             await message.answer(msg, reply_markup=has_cv_keyboard(lang))
             return
-        wait = await message.answer("⏳ در حال ارزیابی رزومه، لطفاً صبر کنید..." if lang == "fa" else "⏳ Evaluating your CV, please wait...")
+        wait = await message.answer(
+            "⏳ در حال ارزیابی رزومه، لطفاً تا پایان تولید صبر کنید و در این مدت پیامی ارسال نکنید..."
+            if lang == "fa"
+            else "⏳ Evaluating your CV, please wait until it finishes and do not send messages..."
+        )
         await _send_score_card(db, mem, wait, edit=True)
 
 
@@ -851,7 +855,11 @@ async def cb_skip_gaps(callback: CallbackQuery) -> None:
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
-        await callback.message.edit_text("⏳ در حال ارزیابی رزومه، لطفاً صبر کنید..." if mem.lang == "fa" else "⏳ Evaluating your CV, please wait...")
+        await callback.message.edit_text(
+            "⏳ در حال ارزیابی رزومه، لطفاً تا پایان تولید صبر کنید و در این مدت پیامی ارسال نکنید..."
+            if mem.lang == "fa"
+            else "⏳ Evaluating your CV, please wait until it finishes and do not send messages..."
+        )
         await _send_score_card(db, mem, callback.message, edit=True)
 
 
@@ -1007,7 +1015,11 @@ async def cb_improve_done(callback: CallbackQuery) -> None:
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
         lang = mem.lang
-        await callback.message.edit_text("⏳ در حال بهینه‌سازی رزومه و محاسبه امتیاز جدید، لطفاً صبر کنید..." if lang == "fa" else "⏳ Optimizing CV & recalculating score, please wait...")
+        await callback.message.edit_text(
+            "⏳ در حال بهینه‌سازی رزومه و محاسبه امتیاز جدید، لطفاً تا پایان تولید صبر کنید و در این مدت پیامی ارسال نکنید..."
+            if lang == "fa"
+            else "⏳ Optimizing CV & recalculating score, please wait until it finishes and do not send messages..."
+        )
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
         all_notes = "\n".join(line for line in bank.raw_cv_text.splitlines() if line.startswith("[Q]:") or line.startswith("[A"))
         changes_made: list[str] = []
@@ -1122,9 +1134,9 @@ async def _advance_to_sop_goal(message: Message, db: AsyncSession, mem: UserMemo
 async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, user_id: str, lang: str) -> None:
     bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
     status_msg = await message.answer(
-        "✍️ Drafting humanized SOP... (this may take a few seconds; contact admin if it stalls)"
+        "✍️ Drafting humanized SOP... Please wait until generation finishes and do not send messages."
         if lang == "en"
-        else "✍️ در حال نگارش SOP استاندارد... (ممکن است چند ثانیه طول بکشد؛ در صورت خطا با ادمین تماس بگیرید)"
+        else "✍️ در حال نگارش SOP استاندارد... لطفاً تا پایان تولید صبر کنید و در این مدت پیامی ارسال نکنید."
     )
     ctx = build_prompt_context(
         mem,
@@ -1535,9 +1547,9 @@ async def _finalize_recommendation(
 ) -> None:
     bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
     status_msg = await message.answer(
-        "📨 Fetching home university letterhead & drafting letter... (this may take a few seconds; contact admin if it stalls)"
+        "📨 Fetching home university letterhead & drafting letter... Please wait until generation finishes and do not send messages."
         if lang == "en"
-        else "📨 در حال دریافت سربرگ دانشگاه مبدا و نگارش توصیه‌نامه... (ممکن است چند ثانیه طول بکشد؛ در صورت خطا با ادمین تماس بگیرید)"
+        else "📨 در حال دریافت سربرگ دانشگاه مبدا و نگارش توصیه‌نامه... لطفاً تا پایان تولید صبر کنید و در این مدت پیامی ارسال نکنید."
     )
     home_uni = bank.rec_inputs.department or (bank.education[0].university if bank.education else "")
     home_logo: str | None = None
@@ -1869,7 +1881,11 @@ async def handle_text_step(message: Message) -> None:
                 mem.fact_bank = bank.model_dump()
 
             if step == "awaiting_cv_extra":
-                wait = await message.answer("⏳ در حال بهینه‌سازی رزومه و محاسبه امتیاز جدید، لطفاً صبر کنید..." if lang == "fa" else "⏳ Optimizing CV & recalculating score, please wait...")
+                wait = await message.answer(
+                    "⏳ در حال بهینه‌سازی رزومه و محاسبه امتیاز جدید، لطفاً تا پایان تولید صبر کنید و در این مدت پیامی ارسال نکنید..."
+                    if lang == "fa"
+                    else "⏳ Optimizing CV & recalculating score, please wait until it finishes and do not send messages..."
+                )
                 all_notes = "\n".join(line for line in bank.raw_cv_text.splitlines() if line.startswith("[Q]:") or line.startswith("[A"))
                 uni_reqs = await _get_uni_cv_requirements(db, mem)
                 bank, changes_made = await apply_cv_improvements(
