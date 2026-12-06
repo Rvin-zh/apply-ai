@@ -398,3 +398,17 @@ async def test_blu_bank_sms_parser_and_payment_api(tmp_path: Path, monkeypatch: 
         assert conf.status_code == 200
         assert conf.json()["status"] == "confirmed"
         assert conf.json()["confirmation_source"] == "admin_api"
+
+        # 4. Individual plans: sop_edits (450k) & new_rec (900k) grant exact plan credits
+        o3 = (await client.post("/api/v1/payments/orders", json={"user_id": "u_addon", "plan_name": "sop_edits"})).json()
+        assert o3["base_amount_toman"] == 450_000 and o3["payable_amount_toman"] > 450_000
+        assert (await client.post(f"/api/v1/payments/{o3['order_id']}/confirm", headers={"X-Admin-Token": "admin-secret"})).status_code == 200
+
+        o4 = (await client.post("/api/v1/payments/orders", json={"user_id": "u_addon", "plan_name": "new_rec"})).json()
+        assert o4["base_amount_toman"] == 900_000 and o4["payable_amount_toman"] > 900_000
+        assert (await client.post(f"/api/v1/payments/{o4['order_id']}/confirm", headers={"X-Admin-Token": "admin-secret"})).status_code == 200
+
+        async with async_session_factory() as db:
+            mem_addon = await get_or_create_memory(db, "u_addon")
+            w_addon = get_wallet(mem_addon)
+            assert w_addon == {"cv": 0, "cv_edits": 0, "sop": 0, "sop_edits": 3, "rec": 1, "rec_edits": 3}

@@ -38,6 +38,7 @@ from app.services.drafting.validator import validate_step_answer
 from app.services.evaluator.scorer import evaluate_cv_comprehensive
 from app.services.memory.store import build_prompt_context, get_or_create_memory, update_working_state, upsert_fact_slice
 from app.services.payments.card_to_card import (
+    PAYMENT_PLANS,
     confirm_payment_order,
     consume_wallet_credit,
     create_payment_order,
@@ -1818,41 +1819,84 @@ def _wallet_text_and_kb(mem: UserMemory) -> tuple[str, InlineKeyboardMarkup]:
             f"• رزومه (CV): <b>{w['cv']}</b> | ویرایش رزومه: <b>{w['cv_edits']}</b>\n"
             f"• انگیزه‌نامه (SOP): <b>{w['sop']}</b> | ویرایش SOP: <b>{w['sop_edits']}</b>\n"
             f"• توصیه‌نامه: <b>{w['rec']}</b> | ویرایش توصیه‌نامه: <b>{w['rec_edits']}</b>\n\n"
-            f"🎁 <b>پکیج کامل اپلای — ۳,۰۰۰,۰۰۰ تومان:</b>\n"
-            f"  ✅ ۱ رزومه کامل + ۳ ویرایش/بهینه‌سازی\n"
-            f"  ✅ ۱ انگیزه‌نامه (SOP) + ۳ ویرایش\n"
-            f"  ✅ ۲ توصیه‌نامه + ۳ ویرایش\n\n"
+            f"🎁 <b>تعرفه‌ها و بسته‌های اپلای:</b>\n"
+            f"• پکیج کامل (۱ CV + ۱ SOP + ۲ توصیه‌نامه + ۹ ویرایش): <b>۳,۰۰۰,۰۰۰ تومان</b>\n"
+            f"• رزومه جدید + ۳ ویرایش: <b>۱,۲۰۰,۰۰۰ تومان</b>\n"
+            f"• SOP جدید + ۳ ویرایش: <b>۱,۲۰۰,۰۰۰ تومان</b>\n"
+            f"• توصیه‌نامه جدید + ۳ ویرایش: <b>۹۰۰,۰۰۰ تومان</b>\n"
+            f"• بسته ۳ ویرایش (CV یا SOP): <b>۴۵۰,۰۰۰</b> | توصیه‌نامه: <b>۳۵۰,۰۰۰</b>\n"
+            f"• پکیج ۹ ویرایش کامل (CV + SOP + توصیه‌نامه): <b>۹۹۰,۰۰۰ تومان</b>\n\n"
             f"پشتیبانی: {html.escape(settings.admin_telegram_username)}"
         )
-        btn = "💳 خرید / شارژ پکیج (۳ میلیون تومان)"
+        rows = [
+            [InlineKeyboardButton(text="🎁 پکیج کامل اپلای (۳,۰۰۰,۰۰۰ تومان)", callback_data="pay:plan:pro")],
+            [
+                InlineKeyboardButton(text="📄 رزومه جدید+۳ویرایش (۱,۲۰۰,۰۰۰)", callback_data="pay:plan:new_cv"),
+                InlineKeyboardButton(text="✍️ SOP جدید+۳ویرایش (۱,۲۰۰,۰۰۰)", callback_data="pay:plan:new_sop"),
+            ],
+            [InlineKeyboardButton(text="📨 توصیه‌نامه جدید + ۳ ویرایش (۹۰۰,۰۰۰ تومان)", callback_data="pay:plan:new_rec")],
+            [
+                InlineKeyboardButton(text="✏️ ۳ ویرایش CV (۴۵۰,۰۰۰)", callback_data="pay:plan:cv_edits"),
+                InlineKeyboardButton(text="✏️ ۳ ویرایش SOP (۴۵۰,۰۰۰)", callback_data="pay:plan:sop_edits"),
+            ],
+            [
+                InlineKeyboardButton(text="✏️ ۳ ویرایش توصیه‌نامه (۳۵۰,۰۰۰)", callback_data="pay:plan:rec_edits"),
+                InlineKeyboardButton(text="⚡ ۹ ویرایش کامل (۹۹۰,۰۰۰)", callback_data="pay:plan:edits_bundle"),
+            ],
+        ]
     else:
         txt = (
             f"💳 <b>Your Wallet &amp; Credits</b>\n"
             f"• CV: <b>{w['cv']}</b> | CV Edits: <b>{w['cv_edits']}</b>\n"
             f"• SOP: <b>{w['sop']}</b> | SOP Edits: <b>{w['sop_edits']}</b>\n"
             f"• Recommendation Letters: <b>{w['rec']}</b> | Rec Edits: <b>{w['rec_edits']}</b>\n\n"
-            f"🎁 <b>Full Apply Package — 3,000,000 Toman:</b>\n"
-            f"  ✅ 1 CV + 3 edits/improvements\n"
-            f"  ✅ 1 SOP + 3 edits\n"
-            f"  ✅ 2 Recommendation Letters + 3 edits\n\n"
+            f"🎁 <b>Packages &amp; Add-on Edits (Toman):</b>\n"
+            f"• Full Apply Package (1 CV + 1 SOP + 2 Recs + 9 Edits): <b>3,000,000</b>\n"
+            f"• New CV + 3 Edits: <b>1,200,000</b> | New SOP + 3 Edits: <b>1,200,000</b>\n"
+            f"• New Recommendation + 3 Edits: <b>900,000</b>\n"
+            f"• 3 CV Edits / 3 SOP Edits: <b>450,000</b> | 3 Rec Edits: <b>350,000</b>\n"
+            f"• 9-Edit Bundle (CV + SOP + Rec): <b>990,000</b>\n\n"
             f"Support: {html.escape(settings.admin_telegram_username)}"
         )
-        btn = "💳 Buy / Top-up Package (3,000,000 Toman)"
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=btn, callback_data="pay:buy_pro")]])
-    return txt, kb
+        rows = [
+            [InlineKeyboardButton(text="🎁 Full Apply Package (3,000,000 Toman)", callback_data="pay:plan:pro")],
+            [
+                InlineKeyboardButton(text="📄 New CV+3Edits (1.2M)", callback_data="pay:plan:new_cv"),
+                InlineKeyboardButton(text="✍️ New SOP+3Edits (1.2M)", callback_data="pay:plan:new_sop"),
+            ],
+            [InlineKeyboardButton(text="📨 New Recommendation + 3 Edits (900,000)", callback_data="pay:plan:new_rec")],
+            [
+                InlineKeyboardButton(text="✏️ 3 CV Edits (450k)", callback_data="pay:plan:cv_edits"),
+                InlineKeyboardButton(text="✏️ 3 SOP Edits (450k)", callback_data="pay:plan:sop_edits"),
+            ],
+            [
+                InlineKeyboardButton(text="✏️ 3 Rec Edits (350k)", callback_data="pay:plan:rec_edits"),
+                InlineKeyboardButton(text="⚡ 9-Edit Bundle (990k)", callback_data="pay:plan:edits_bundle"),
+            ],
+        ]
+    return txt, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _send_pay_invoice(db: AsyncSession, mem: UserMemory, target_msg: Message, edit: bool = False) -> None:
-    order = await create_payment_order(db, user_id=mem.user_id)
+async def _send_pay_invoice(
+    db: AsyncSession,
+    mem: UserMemory,
+    target_msg: Message,
+    plan_name: str = "pro",
+    edit: bool = False,
+) -> None:
+    order = await create_payment_order(db, user_id=mem.user_id, plan_name=plan_name)
     update_working_state(mem, step="awaiting_payment_receipt", turn_summary=f"Order={order.id}")
     await db.commit()
     lang = mem.lang
+    plan_cfg = PAYMENT_PLANS.get(plan_name) or PAYMENT_PLANS["pro"]
+    plan_title = plan_cfg["title_fa" if lang == "fa" else "title_en"]
     card_num = settings.payment_card_number or "6219-8618-4464-5951"
     holder = settings.payment_card_holder or "فایق ظاهری"
     admin_user = settings.admin_telegram_username or "@applify_support"
     if lang == "fa":
         txt = (
             f"💳 <b>پرداخت کارت‌به‌کارت (بلوبانک)</b>\n"
+            f"• بسته انتخابی: <b>{html.escape(plan_title)}</b>\n"
             f"• کد سفارش: <code>{order.id}</code>\n"
             f"• شماره کارت: <code>{html.escape(card_num)}</code> ({html.escape(holder)})\n"
             f"• مبلغ دقیق جهت تایید خودکار: <b>{order.payable_amount_toman:,} تومان</b>\n\n"
@@ -1862,6 +1906,7 @@ async def _send_pay_invoice(db: AsyncSession, mem: UserMemory, target_msg: Messa
     else:
         txt = (
             f"💳 <b>Card-to-Card Payment (Blu Bank)</b>\n"
+            f"• Package: <b>{html.escape(plan_title)}</b>\n"
             f"• Order ID: <code>{order.id}</code>\n"
             f"• Card Number: <code>{html.escape(card_num)}</code> ({html.escape(holder)})\n"
             f"• Exact Payable Amount: <b>{order.payable_amount_toman:,} Toman</b>\n\n"
@@ -1893,13 +1938,14 @@ async def cb_open_wallet(callback: CallbackQuery) -> None:
     await callback.message.answer(txt, reply_markup=kb)
 
 
-@dp.callback_query(F.data == "pay:buy_pro")
+@dp.callback_query(F.data.startswith("pay:plan:") | (F.data == "pay:buy_pro"))
 async def cb_buy_pro(callback: CallbackQuery) -> None:
     await callback.answer()
+    plan_name = callback.data.split(":", 2)[2] if callback.data.startswith("pay:plan:") else "pro"
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
-        await _send_pay_invoice(db, mem, callback.message, edit=False)
+        await _send_pay_invoice(db, mem, callback.message, plan_name=plan_name, edit=False)
 
 
 @dp.message(Command("pay"))

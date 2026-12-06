@@ -27,6 +27,57 @@ PRO_PACKAGE_CREDITS: dict[str, int] = {
     "rec_edits": 3,
 }
 
+PAYMENT_PLANS: dict[str, dict] = {
+    "pro": {
+        "price_toman": 3_000_000,
+        "title_fa": "🎁 پکیج کامل اپلای (۱ رزومه + ۱ SOP + ۲ توصیه‌نامه + ۹ ویرایش)",
+        "title_en": "🎁 Full Apply Package (1 CV + 1 SOP + 2 Recs + 9 Edits)",
+        "credits": PRO_PACKAGE_CREDITS,
+    },
+    "new_cv": {
+        "price_toman": 1_200_000,
+        "title_fa": "📄 رزومه جدید + ۳ ویرایش",
+        "title_en": "📄 New CV + 3 Edits",
+        "credits": {"cv": 1, "cv_edits": 3},
+    },
+    "new_sop": {
+        "price_toman": 1_200_000,
+        "title_fa": "✍️ SOP جدید + ۳ ویرایش",
+        "title_en": "✍️ New SOP + 3 Edits",
+        "credits": {"sop": 1, "sop_edits": 3},
+    },
+    "new_rec": {
+        "price_toman": 900_000,
+        "title_fa": "📨 توصیه‌نامه جدید + ۳ ویرایش",
+        "title_en": "📨 New Recommendation + 3 Edits",
+        "credits": {"rec": 1, "rec_edits": 3},
+    },
+    "cv_edits": {
+        "price_toman": 450_000,
+        "title_fa": "✏️ ۳ ویرایش رزومه (CV)",
+        "title_en": "✏️ 3 CV Edits",
+        "credits": {"cv_edits": 3},
+    },
+    "sop_edits": {
+        "price_toman": 450_000,
+        "title_fa": "✏️ ۳ ویرایش انگیزه‌نامه (SOP)",
+        "title_en": "✏️ 3 SOP Edits",
+        "credits": {"sop_edits": 3},
+    },
+    "rec_edits": {
+        "price_toman": 350_000,
+        "title_fa": "✏️ ۳ ویرایش توصیه‌نامه",
+        "title_en": "✏️ 3 Recommendation Edits",
+        "credits": {"rec_edits": 3},
+    },
+    "edits_bundle": {
+        "price_toman": 990_000,
+        "title_fa": "⚡ پکیج ۹ ویرایش (۳ CV + ۳ SOP + ۳ توصیه‌نامه)",
+        "title_en": "⚡ 9-Edit Bundle (3 CV + 3 SOP + 3 Rec)",
+        "credits": {"cv_edits": 3, "sop_edits": 3, "rec_edits": 3},
+    },
+}
+
 
 def get_wallet(mem: UserMemory) -> dict[str, int]:
     """Read current credit balances from UserMemory.fact_bank['_wallet']."""
@@ -34,15 +85,21 @@ def get_wallet(mem: UserMemory) -> dict[str, int]:
     return {k: int(raw.get(k, 0)) for k in PRO_PACKAGE_CREDITS}
 
 
-def grant_pro_package(mem: UserMemory) -> dict[str, int]:
-    """Add 3M Toman Pro package credits to UserMemory wallet."""
+def grant_plan_credits(mem: UserMemory, plan_name: str) -> dict[str, int]:
+    """Add credits for the purchased plan to UserMemory wallet."""
+    plan = PAYMENT_PLANS.get(plan_name) or PAYMENT_PLANS["pro"]
     fb = dict(mem.fact_bank or {})
     wallet = get_wallet(mem)
-    for k, v in PRO_PACKAGE_CREDITS.items():
+    for k, v in plan["credits"].items():
         wallet[k] = wallet.get(k, 0) + v
     fb["_wallet"] = wallet
     mem.fact_bank = fb
     return wallet
+
+
+def grant_pro_package(mem: UserMemory) -> dict[str, int]:
+    """Add 3M Toman Pro package credits to UserMemory wallet."""
+    return grant_plan_credits(mem, "pro")
 
 
 def consume_wallet_credit(mem: UserMemory, key: str) -> bool:
@@ -122,7 +179,9 @@ async def create_payment_order(
     plan_name: str = "pro",
 ) -> PaymentOrder:
     """Create a pending Card-to-Card order with a unique 3-digit Toman suffix for SMS matching."""
-    base = int(base_amount_toman or settings.payment_default_amount_toman)
+    plan_cfg = PAYMENT_PLANS.get(plan_name)
+    default_price = plan_cfg["price_toman"] if plan_cfg else settings.payment_default_amount_toman
+    base = int(base_amount_toman or default_price)
     existing = set(
         (await db.execute(select(PaymentOrder.payable_amount_toman).where(PaymentOrder.status == "pending"))).scalars().all()
     )
@@ -163,7 +222,7 @@ async def confirm_payment_order(
     order.confirmed_at = datetime.now(timezone.utc)
 
     mem = await get_or_create_memory(db, order.user_id)
-    grant_pro_package(mem)
+    grant_plan_credits(mem, order.plan_name)
     rules = [r for r in (mem.user_rules or []) if not r.startswith("paid_plan=")]
     rules.append(f"paid_plan={order.plan_name}")
     mem.user_rules = rules[:10]
