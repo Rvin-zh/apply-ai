@@ -226,6 +226,7 @@ async def api_create_payment_order(req: CreatePaymentOrderRequest, db: AsyncSess
         "payable_amount_toman": order.payable_amount_toman,
         "card_number": settings.payment_card_number,
         "card_holder": settings.payment_card_holder,
+        "iban": settings.payment_iban,
         "status": order.status,
     }
 

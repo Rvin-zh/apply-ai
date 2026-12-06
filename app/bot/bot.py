@@ -1814,6 +1814,9 @@ def _wallet_text_and_kb(mem: UserMemory) -> tuple[str, InlineKeyboardMarkup]:
     w = get_wallet(mem)
     lang = mem.lang
     is_free = settings.is_free_user(mem.user_id)
+    card_num = settings.payment_card_number or "6219-8618-4464-5951"
+    iban = settings.payment_iban or "IR580560611828005500395501"
+    holder = settings.payment_card_holder or "فایق ظاهری"
     if lang == "fa":
         free_banner = "🆓 <b>حساب تست / رایگان فعال است (دسترسی نامحدود)</b>\n\n" if is_free else ""
         txt = (
@@ -1828,6 +1831,9 @@ def _wallet_text_and_kb(mem: UserMemory) -> tuple[str, InlineKeyboardMarkup]:
             f"• توصیه‌نامه جدید + ۳ ویرایش: <b>۹۰۰,۰۰۰ تومان</b>\n"
             f"• بسته ۳ ویرایش (CV یا SOP): <b>۴۵۰,۰۰۰</b> | توصیه‌نامه: <b>۳۵۰,۰۰۰</b>\n"
             f"• پکیج ۹ ویرایش کامل (CV + SOP + توصیه‌نامه): <b>۹۹۰,۰۰۰ تومان</b>\n\n"
+            f"🏦 <b>اطلاعات واریز (بلوبانک — {html.escape(holder)}):</b>\n"
+            f"• شماره کارت: <code>{html.escape(card_num)}</code>\n"
+            f"• شماره شبا: <code>{html.escape(iban)}</code>\n\n"
             f"پشتیبانی: {html.escape(settings.admin_telegram_username)}"
         )
         rows = [
@@ -1858,6 +1864,9 @@ def _wallet_text_and_kb(mem: UserMemory) -> tuple[str, InlineKeyboardMarkup]:
             f"• New Recommendation + 3 Edits: <b>900,000</b>\n"
             f"• 3 CV Edits / 3 SOP Edits: <b>450,000</b> | 3 Rec Edits: <b>350,000</b>\n"
             f"• 9-Edit Bundle (CV + SOP + Rec): <b>990,000</b>\n\n"
+            f"🏦 <b>Blu Bank Transfer ({html.escape(holder)}):</b>\n"
+            f"• Card Number: <code>{html.escape(card_num)}</code>\n"
+            f"• Sheba (IBAN): <code>{html.escape(iban)}</code>\n\n"
             f"Support: {html.escape(settings.admin_telegram_username)}"
         )
         rows = [
@@ -1894,13 +1903,16 @@ async def _send_pay_invoice(
     plan_title = plan_cfg["title_fa" if lang == "fa" else "title_en"]
     card_num = settings.payment_card_number or "6219-8618-4464-5951"
     holder = settings.payment_card_holder or "فایق ظاهری"
+    iban = settings.payment_iban or "IR580560611828005500395501"
     admin_user = settings.admin_telegram_username or "@applify_support"
     if lang == "fa":
         txt = (
             f"💳 <b>پرداخت کارت‌به‌کارت (بلوبانک)</b>\n"
             f"• بسته انتخابی: <b>{html.escape(plan_title)}</b>\n"
             f"• کد سفارش: <code>{order.id}</code>\n"
-            f"• شماره کارت: <code>{html.escape(card_num)}</code> ({html.escape(holder)})\n"
+            f"• به نام: <b>{html.escape(holder)}</b>\n"
+            f"• شماره کارت: <code>{html.escape(card_num)}</code>\n"
+            f"• شماره شبا: <code>{html.escape(iban)}</code>\n"
             f"• مبلغ دقیق جهت تایید خودکار: <b>{order.payable_amount_toman:,} تومان</b>\n\n"
             f"⏱️ لطفاً <b>ظرف ۳۰ دقیقه آینده دقیقاً همین مبلغ</b> را واریز کنید تا پس از پیامک بانک خودکار در کیف پول شما ثبت شود.\n"
             f"⚠️ اگر بیشتر از ۳۰ دقیقه گذشت یا با مبلغ متفاوت واریز کردید، حتماً تصویر رسید را همینجا یا به ادمین {html.escape(admin_user)} بفرستید."
@@ -1910,7 +1922,9 @@ async def _send_pay_invoice(
             f"💳 <b>Card-to-Card Payment (Blu Bank)</b>\n"
             f"• Package: <b>{html.escape(plan_title)}</b>\n"
             f"• Order ID: <code>{order.id}</code>\n"
-            f"• Card Number: <code>{html.escape(card_num)}</code> ({html.escape(holder)})\n"
+            f"• Account Holder: <b>{html.escape(holder)}</b>\n"
+            f"• Card Number: <code>{html.escape(card_num)}</code>\n"
+            f"• Sheba (IBAN): <code>{html.escape(iban)}</code>\n"
             f"• Exact Payable Amount: <b>{order.payable_amount_toman:,} Toman</b>\n\n"
             f"⏱️ Please transfer this <b>exact amount within 30 minutes</b> for instant SMS auto-confirmation.\n"
             f"⚠️ After 30 minutes (or if the amount differs), send your receipt here or message admin {html.escape(admin_user)}."
