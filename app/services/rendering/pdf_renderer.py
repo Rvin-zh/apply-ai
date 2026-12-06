@@ -88,6 +88,10 @@ def _build_document_pdf_once(
 
     if meta.get("title"):
         story.append(Paragraph(escape(meta["title"]), s_title))
+    if meta.get("recipient"):
+        story.append(Paragraph(escape(meta["recipient"]), s_contact))
+    if meta.get("salutation"):
+        story.append(Paragraph(escape(meta["salutation"]), s_body))
 
     section_titles: dict[str, str] = doc_dict.get("section_titles", {})
     is_bulleted = bool(section_titles)
@@ -104,6 +108,12 @@ def _build_document_pdf_once(
                     story.append(Paragraph(f"• {escape(clean_item)}", s_body))
         else:
             story.append(Paragraph(escape(" ".join(items)), s_body))
+
+    if meta.get("signoff"):
+        story.append(Spacer(1, 4))
+        story.append(Paragraph(escape(meta["signoff"]), s_body))
+    if meta.get("signature"):
+        story.append(Paragraph(f"<b>{escape(meta['signature'])}</b>", s_body))
 
     pdf.build(story)
     return verify_pdf_ligatures(out_pdf)

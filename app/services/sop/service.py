@@ -1,19 +1,31 @@
+from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
 from app.core.config import settings
 from app.core.cost_control import cost_tracker
 from app.core.logging import logger
-from app.prompts.sop_prompts import build_sop_system_prompt
+from app.prompts.sop_prompts import build_sop_planner_prompt, build_sop_system_prompt
 from app.services.drafting.agents import SectionedDraft, materialize_through_doc_editor
+from app.services.drafting.doc_engine import InProcessDocEditor, attach_doc_editor_tools
 
 
-def create_sop_agent(model: str | None = None) -> Agent[None, SectionedDraft]:
-    """Create the dedicated PydanticAI Statement of Purpose drafting agent."""
-    return Agent(
+class SOPPlan(BaseModel):
+    normalized_university: str = Field(description="Properly capitalized target university name, e.g. 'TU Berlin'.")
+    filtered_courses_and_labs: list[str] = Field(default_factory=list, description="Only courses/labs genuinely relevant to the student's target CS/AI/engineering field.")
+    filtered_professors: list[str] = Field(default_factory=list, description="Only professors whose research genuinely matches the student's target field; empty if none match.")
+    paragraph_outline: dict[str, str] = Field(description="Concrete plan for p1, p2, p3, p4, p5.")
+
+
+def create_sop_agent(model: str | None = None) -> Agent[InProcessDocEditor, str]:
+    """Create the tool-enabled PydanticAI Statement of Purpose drafting & Humanizer agent."""
+    agent: Agent[InProcessDocEditor, str] = Agent(
         model or settings.llm_default_model,
-        output_type=SectionedDraft,
+        deps_type=InProcessDocEditor,
+        output_type=str,
         system_prompt=build_sop_system_prompt(),
     )
+    attach_doc_editor_tools(agent)
+    return agent
 
 
 async def generate_sop_document(
@@ -22,34 +34,73 @@ async def generate_sop_document(
     user_id: str = "default",
     draft_override: SectionedDraft | None = None,
 ) -> tuple[dict, str, dict]:
-    """Generate and humanize an SOP through InProcessDocEditor with cost tracking."""
+    """2-chain SOP generation: Planner (Chain 1) -> Tool-driven DocEditor + Humanizer/Sepia loop (Chain 2)."""
+    final_meta = dict(metadata)
     if draft_override is not None:
-        draft = draft_override
-    else:
-        cost_tracker.check_budget(user_id)
-        model_name = settings.llm_default_model
-        agent = create_sop_agent(model_name)
-        result = await agent.run(f"Draft a rich, natural 520-620 word 1-page SOP using only these verified facts:\n{prompt_context}")
-        usage = result.usage
-        cost_tracker.record_usage(user_id, model_name, usage.input_tokens or 0, usage.output_tokens or 0)
-        draft = result.output
+        editor, stats = materialize_through_doc_editor(draft_override, final_meta)
+        logger.info("sop_generated user=%s words=%d clean=%s", user_id, stats["total_words"], stats["is_clean"])
+        return editor.to_dict(), editor.render_plain_text(), stats
 
-    editor, stats = materialize_through_doc_editor(draft, metadata)
-    if draft_override is None and stats["total_words"] < 460:
+    cost_tracker.check_budget(user_id)
+    model_name = settings.llm_default_model
+
+    # Chain 1: Strategic Planner & Off-Topic Filter
+    plan_text = ""
+    try:
+        planner = Agent(model_name, output_type=SOPPlan, system_prompt=build_sop_planner_prompt())
+        plan_res = await planner.run(f"Plan a 1-page SOP from these verified facts:\n{prompt_context}")
+        pu = plan_res.usage
+        cost_tracker.record_usage(user_id, model_name, pu.input_tokens or 0, pu.output_tokens or 0)
+        plan = plan_res.output
+        if plan.normalized_university:
+            final_meta["recipient"] = f"Admissions Committee, {plan.normalized_university}"
+        plan_text = (
+            f"\nSOP_PLAN:\nUniversity: {plan.normalized_university}\n"
+            f"Relevant Courses/Labs: {plan.filtered_courses_and_labs}\n"
+            f"Relevant Professors: {plan.filtered_professors}\n"
+            f"Outline: {plan.paragraph_outline}"
+        )
+    except Exception:
+        pass
+
+    # Chain 2: Tool-Driven Drafting & Humanizer/Sepia Revision
+    editor = InProcessDocEditor()
+    for k, v in final_meta.items():
+        editor.set_meta(k, v)
+
+    agent = create_sop_agent(model_name)
+    res = await agent.run(
+        f"Draft and polish a 480-560 word 1-page SOP using the doc_editor tools (`add_sentence`, `get_stats`, `edit_sentence`).\n"
+        f"{prompt_context}{plan_text}",
+        deps=editor,
+    )
+    u = res.usage
+    cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)
+
+    # Polish pass if any flags, flat_runs, or short length remain
+    st = editor.stats()
+    if not st.is_clean or st.total_words < 440:
         try:
             cost_tracker.check_budget(user_id)
-            exp_res = await agent.run(
-                f"The previous SOP draft was only {stats['total_words']} words, which is too short. "
-                f"Expand each paragraph with concrete technical detail from the verified facts so the total is 520-620 words (still fitting 1 page), "
-                f"keeping a natural human voice and all rules:\n{prompt_context}"
+            polish_res = await agent.run(
+                f"Call `get_document()` and `get_stats()`. Current stats: words={st.total_words}, flat_runs={st.flat_runs}, flags={st.flags}, is_clean={st.is_clean}. "
+                f"Use `edit_sentence` (and `add_sentence` if under 460 words) until `get_stats()` reports `is_clean=True` and ~480-550 words.",
+                deps=editor,
             )
-            u2 = exp_res.usage
+            u2 = polish_res.usage
             cost_tracker.record_usage(user_id, model_name, u2.input_tokens or 0, u2.output_tokens or 0)
-            exp_editor, exp_stats = materialize_through_doc_editor(exp_res.output, metadata)
-            if exp_stats["total_words"] > stats["total_words"]:
-                editor, stats = exp_editor, exp_stats
+            st = editor.stats()
         except Exception:
             pass
+
+    stats = {
+        "total_words": st.total_words,
+        "add_count": st.add_count,
+        "edit_count": st.edit_count,
+        "flat_runs": st.flat_runs,
+        "flags": st.flags,
+        "is_clean": st.is_clean,
+    }
     logger.info("sop_generated user=%s words=%d clean=%s", user_id, stats["total_words"], stats["is_clean"])
     return editor.to_dict(), editor.render_plain_text(), stats
 
@@ -70,7 +121,7 @@ async def draft_sop_step_ai_answer(
     step_desc = {
         "question": "Core technical or research problem the applicant wants to investigate in graduate school, grounded in their real CV projects.",
         "proof": "Strongest 1-2 projects or research/work experiences from their CV and their concrete personal contribution/results.",
-        "fit": f"Why {target_uni} fits: pick 2-3 specific courses, labs, or professors from the provided university context and explain the technical connection (do NOT claim to have read a paper).",
+        "fit": f"Why {target_uni} fits: pick 2-3 specific courses, labs, or professors from the provided university context that genuinely match CS/AI (ignore off-topic entries) and explain the technical connection.",
         "goal": f"Specific post-graduation research or engineering goal after completing the degree at {target_uni}.",
     }.get(step_tag, "SOP step answer")
     agent = Agent(

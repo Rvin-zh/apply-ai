@@ -834,10 +834,15 @@ async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, use
         uk = (await db.execute(select(UniversityKnowledge).where(UniversityKnowledge.cache_key == cache_key))).scalar_one_or_none()
         if uk:
             ctx += f"\nTARGET_UNIVERSITY_CONTEXT:\n{json.dumps({'courses': (uk.courses or [])[:10], 'labs': (uk.labs or [])[:8], 'professors': (uk.professors or [])[:8], 'priorities': (uk.priorities or [])[:8]}, ensure_ascii=False)}"
+    target_prog = ", ".join(mem.target_degrees or []) or "Graduate Program"
     meta = {
         "name": bank.identity.full_name or "Applicant",
         "contact": " | ".join(x for x in [bank.identity.city_country, bank.identity.email, bank.identity.github] if x),
-        "title": f"Statement of Purpose - {mem.target_university or 'Target Program'}",
+        "title": f"Statement of Purpose - {target_prog}",
+        "recipient": f"Admissions Committee, {mem.target_university or 'Target University'}",
+        "salutation": "Dear Admissions Committee,",
+        "signoff": "Sincerely,",
+        "signature": bank.identity.full_name or "Applicant",
     }
     try:
         doc_dict, plain, stats = await generate_sop_document(ctx, meta, user_id=user_id)

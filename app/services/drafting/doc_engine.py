@@ -120,6 +120,10 @@ class InProcessDocEditor:
         self.sections[section][index] = s
         self.edit_count += 1
 
+    def remove_sentence(self, section: str, index: int) -> None:
+        if section in self.sections and 0 <= index < len(self.sections[section]):
+            self.sections[section].pop(index)
+
     def stats(self) -> DocStats:
         total_words = 0
         flat_runs: list[str] = []
@@ -170,3 +174,57 @@ class InProcessDocEditor:
 
     def render_plain_text(self) -> str:
         return "\n\n".join(" ".join(self.sections[sec]) for sec in self.section_order if self.sections[sec])
+
+
+def attach_doc_editor_tools(agent) -> None:
+    """Attach doc_editor.py Python tools (add, edit, remove, get_stats, get_document) to a PydanticAI Agent."""
+    from pydantic_ai import RunContext
+
+    @agent.tool
+    def add_sentence(ctx: RunContext[InProcessDocEditor], section: str, sentence: str) -> str:
+        """Add one single sentence to a section (e.g. 'p1'). Returns its index or a validation error."""
+        try:
+            idx = ctx.deps.add_sentence(section, sentence)
+            return f"Added {section}[{idx}]"
+        except Exception as exc:
+            return f"ERROR: {exc}"
+
+    @agent.tool
+    def edit_sentence(ctx: RunContext[InProcessDocEditor], section: str, index: int, new_sentence: str) -> str:
+        """Edit a sentence in-place (must be a single sentence and change >= 2 words)."""
+        try:
+            ctx.deps.edit_sentence(section, index, new_sentence)
+            return f"Edited {section}[{index}]"
+        except Exception as exc:
+            return f"ERROR: {exc}"
+
+    @agent.tool
+    def remove_sentence(ctx: RunContext[InProcessDocEditor], section: str, index: int) -> str:
+        """Remove a sentence from a section by index."""
+        try:
+            ctx.deps.remove_sentence(section, index)
+            return f"Removed {section}[{index}]"
+        except Exception as exc:
+            return f"ERROR: {exc}"
+
+    @agent.tool
+    def get_stats(ctx: RunContext[InProcessDocEditor]) -> dict:
+        """Return total_words, add_count, edit_count, flat_runs, flags, and is_clean."""
+        st = ctx.deps.stats()
+        return {
+            "total_words": st.total_words,
+            "add_count": st.add_count,
+            "edit_count": st.edit_count,
+            "flat_runs": st.flat_runs,
+            "flags": st.flags,
+            "is_clean": st.is_clean,
+        }
+
+    @agent.tool
+    def get_document(ctx: RunContext[InProcessDocEditor]) -> str:
+        """Return all sections and numbered sentences for review."""
+        lines: list[str] = []
+        for sec in ctx.deps.section_order:
+            for idx, s in enumerate(ctx.deps.sections[sec]):
+                lines.append(f"{sec}[{idx}]: {s}")
+        return "\n".join(lines) if lines else "(empty)"
