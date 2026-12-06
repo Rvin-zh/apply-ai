@@ -47,7 +47,10 @@ async def _extract_programme_requirements(
                     "Keep each bullet concise (1 short phrase/sentence). Never invent requirements not supported by the snippets."
                 ),
             )
-            res = await agent.run(f"University: {university}\nProgramme/Topic: {topic}\n\nSearch Snippets:\n" + "\n".join(snippets[:12]))
+            res = await asyncio.wait_for(
+                agent.run(f"University: {university}\nProgramme/Topic: {topic}\n\nSearch Snippets:\n" + "\n".join(snippets[:12])),
+                timeout=20.0,
+            )
             if res.output and (res.output.cv_requirements or res.output.sop_requirements or res.output.admission_requirements):
                 return res.output
         except Exception:

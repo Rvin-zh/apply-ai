@@ -159,8 +159,8 @@ async def _render_and_send_cv(mem: UserMemory, target_msg: Message) -> None:
     page_sz = "letter" if "letter" in (bank.cv_layout or "") else "a4"
     tgt_pages = 2 if "2page" in (bank.cv_layout or "") else 1
     cv_dict = full_cv.model_dump()
-    render_academic_cv_pdf(cv_dict, out_pdf, page_size_name=page_sz, target_pages=tgt_pages)
-    render_academic_cv_docx(cv_dict, out_docx)
+    await asyncio.to_thread(render_academic_cv_pdf, cv_dict, out_pdf, page_size_name=page_sz, target_pages=tgt_pages)
+    await asyncio.to_thread(render_academic_cv_docx, cv_dict, out_docx)
     await target_msg.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
     await target_msg.answer_document(BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name))
 

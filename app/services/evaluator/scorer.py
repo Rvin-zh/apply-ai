@@ -1,3 +1,4 @@
+import asyncio
 import re
 from typing import Optional
 
@@ -179,7 +180,7 @@ async def evaluate_cv_comprehensive(
             else ""
         )
         structured_json = bank.model_dump_json(exclude={"raw_cv_text"})
-        res = await agent.run(f"{uni_ctx}{prev_block}\n\nStructured FactBank:\n{structured_json}{raw_block}")
+        res = await asyncio.wait_for(agent.run(f"{uni_ctx}{prev_block}\n\nStructured FactBank:\n{structured_json}{raw_block}"), timeout=35.0)
         u = res.usage
         cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)
         rep = res.output

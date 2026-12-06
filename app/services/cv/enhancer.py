@@ -1,5 +1,7 @@
 """LLM-powered CV input translator & rewriter (converts Persian/English answers and optimizes CV wording for target uni)."""
 
+import asyncio
+
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
@@ -284,10 +286,22 @@ async def generate_structured_cv_layout(
         f"Target: {target_uni} | {target_degrees or []}{req_block}\n"
         f"Structured FactBank:\n{bank.model_dump_json(exclude={'raw_cv_text'})}{raw_block}"
     )
-    res = await agent.run(prompt)
-    u = res.usage
-    cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)
-    cv_draft = res.output
+    try:
+        res = await asyncio.wait_for(agent.run(prompt), timeout=45.0)
+        u = res.usage
+        cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)
+        cv_draft = res.output
+    except Exception:
+        return FullAcademicCV(
+            name=bank.identity.full_name or "Applicant",
+            contact=contact,
+            sections=[
+                CVSection(
+                    title="Education",
+                    entries=[CVEntry(heading=e.university or "University", subheading=f"{e.degree} {e.major}".strip(), bullets=[f"GPA: {e.gpa}/{e.scale}"] if e.gpa else []) for e in bank.education],
+                )
+            ],
+        )
 
     # Chain 2: Humanizer/Sepia & bullet-crispness polish pass
     try:
@@ -302,7 +316,10 @@ async def generate_structured_cv_layout(
                 "- Keep ALL verified dates, GPAs, courses, GitHub links, and technical details intact. NEVER drop entries or invent facts."
             ),
         )
-        p_res = await polisher.run(f"Polish this academic CV for clarity, de-AI tone, and target alignment ({target_uni} | {target_degrees or []}):\n{cv_draft.model_dump_json()}")
+        p_res = await asyncio.wait_for(
+            polisher.run(f"Polish this academic CV for clarity, de-AI tone, and target alignment ({target_uni} | {target_degrees or []}):\n{cv_draft.model_dump_json()}"),
+            timeout=25.0,
+        )
         pu = p_res.usage
         cost_tracker.record_usage(user_id, settings.llm_default_model, pu.input_tokens or 0, pu.output_tokens or 0)
         if p_res.output and p_res.output.sections:
