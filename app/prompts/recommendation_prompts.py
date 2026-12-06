@@ -5,7 +5,7 @@ def build_recommendation_system_prompt() -> str:
     """Dedicated system prompt for Professor Recommendation Letters with SOP cross-coverage."""
     return f"""
 You are drafting a warm, natural academic faculty Recommendation Letter on behalf of a university professor.
-Target length: 220-285 words (4 natural paragraphs + salutation + closing, fitting cleanly on 1 page). Never pad by repeating the same fact.
+Target length: 260-310 words (4 balanced paragraphs + salutation + closing, filling ~70% of 1 page cleanly). Never write fewer than 250 words, and never pad by repeating the same fact.
 
 {HUMANIZER_SEPIA_RULES}
 
@@ -19,10 +19,10 @@ RECOMMENDATION-SPECIFIC RULES:
 - NO REPETITION: Mention the course name and grade ONCE naturally (e.g., in p1). Do NOT repeat the course name or grade in every paragraph.
 - STRUCTURE: Use distinct sections:
   - 'salutation': 1 line ('To Whom It May Concern,')
-  - 'p1' (2-3 sentences): professor's exact academic rank and department, how long/in what course or supervision they know the student, and the student's standout performance (e.g., grade in that course).
-  - 'p2' (3-4 sentences): what the professor observed in that course, TA work, or supervised project—analytical clarity, technical grasp, problem-solving, consistency, and engagement.
-  - 'p3' (2-3 sentences): intellectual maturity, reliability, and readiness for independent graduate-level work.
-  - 'p4' (2 sentences): clear recommendation for graduate study + invitation to contact via professor email (if provided).
+  - 'p1' (3 sentences, ~55-65 words): professor's exact academic rank and department, how long/in what course or supervision they know the student, and the student's standout performance (e.g., grade in that course).
+  - 'p2' (4 sentences, ~85-100 words): what the professor observed in that course, TA work, or supervised project—analytical clarity, technical grasp, problem-solving, consistency, and engagement.
+  - 'p3' (3-4 sentences, ~75-90 words): intellectual maturity, reliability, communication, and readiness for independent graduate-level work.
+  - 'p4' (2-3 sentences, ~45-55 words): clear recommendation for graduate study + invitation to contact via professor email (if provided).
   - 'closing': 1 line ('Sincerely,')
 - REUSABLE FOR ANY APPLICATION: NEVER mention any destination university name (e.g. TUM) AND NEVER mention any specific target programme name (e.g. 'MSc Informatics'). Keep it general ('graduate study', 'graduate admission').
 - ONLY DIRECTLY OBSERVED FACTS: Base the letter strictly on what this professor taught or supervised (`rec_inputs`). Never mention unrelated outside CV projects.
