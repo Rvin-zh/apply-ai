@@ -39,6 +39,15 @@ class Settings(BaseSettings):
 
     telegram_bot_token: str = ""
 
+    # Iran Card-to-Card (Blu Bank) & SMS Forwarder payment settings
+    payment_card_number: str = ""
+    payment_card_holder: str = ""
+    payment_sms_webhook_secret: str = ""
+    payment_admin_api_secret: str = ""
+    admin_telegram_username: str = "@applify_support"
+    admin_telegram_chat_id: str = ""
+    payment_default_amount_toman: int = 290000
+
     data_dir: Path = Path("./data")
 
     @property

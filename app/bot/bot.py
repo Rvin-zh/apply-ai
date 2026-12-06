@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.cost_control import BudgetExceededError
 from app.core.logging import logger
-from app.db.models import UniversityKnowledge, UserMemory
+from app.db.models import PaymentOrder, UniversityKnowledge, UserMemory
 from app.db.session import async_session_factory, init_db
 from app.i18n import t
 from app.schemas.facts import EducationEntry, ProjectEntry, RecommendationInputs, VerifiedFactBank
@@ -37,6 +37,7 @@ from app.services.cv.parser import parse_cv_deterministic
 from app.services.drafting.validator import validate_step_answer
 from app.services.evaluator.scorer import evaluate_cv_comprehensive
 from app.services.memory.store import build_prompt_context, get_or_create_memory, update_working_state, upsert_fact_slice
+from app.services.payments.card_to_card import confirm_payment_order, create_payment_order, reject_payment_order
 from app.services.recommender.prof_lookup import find_professor_email, lookup_professor_candidates
 from app.services.recommender.service import generate_recommendation_document
 from app.services.rendering.docx_renderer import render_academic_cv_docx, render_document_docx, render_recommendation_docx
@@ -1706,6 +1707,143 @@ async def cb_render_cv(callback: CallbackQuery) -> None:
         _RENDERING_USERS.discard(user_id)
 
 
+def _pay_admin_keyboard(order_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ تایید پرداخت", callback_data=f"pay_admin:approve:{order_id}"),
+                InlineKeyboardButton(text="❌ رد پرداخت", callback_data=f"pay_admin:reject:{order_id}"),
+            ]
+        ]
+    )
+
+
+async def _forward_receipt_to_admin(
+    bot: Bot | None,
+    db: AsyncSession,
+    user_id: str,
+    username: str,
+    receipt_note: str,
+    photo_file_id: str = "",
+) -> str:
+    """Attach receipt info to user's latest pending order and forward to admin Telegram chat."""
+    order = (
+        await db.execute(
+            select(PaymentOrder)
+            .where(PaymentOrder.user_id == user_id, PaymentOrder.status == "pending")
+            .order_by(PaymentOrder.created_at.desc())
+        )
+    ).scalar_one_or_none()
+    if order is None:
+        order = await create_payment_order(db, user_id=user_id)
+    order.receipt_note = receipt_note[:1000]
+    await db.commit()
+
+    admin_chat = (settings.admin_telegram_chat_id or "").strip()
+    if admin_chat and bot is not None:
+        caption = (
+            f"💳 <b>رسید کارت‌به‌کارت جدید</b>\n"
+            f"• سفارش: <code>{order.id}</code>\n"
+            f"• کاربر: <code>{user_id}</code> ({html.escape(username or '-')})\n"
+            f"• مبلغ دقیق: <b>{order.payable_amount_toman:,} تومان</b>\n"
+            f"• توضیح/کد پیگیری: {html.escape(receipt_note or '-')}"
+        )
+        try:
+            if photo_file_id:
+                await bot.send_photo(admin_chat, photo=photo_file_id, caption=caption, reply_markup=_pay_admin_keyboard(order.id))
+            else:
+                await bot.send_message(admin_chat, text=caption, reply_markup=_pay_admin_keyboard(order.id))
+        except Exception:
+            logger.exception("Failed forwarding payment receipt to admin chat")
+    return order.id
+
+
+@dp.message(Command("pay"))
+async def cmd_pay(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        order = await create_payment_order(db, user_id=user_id)
+        update_working_state(mem, step="awaiting_payment_receipt", turn_summary=f"Order={order.id}")
+        await db.commit()
+        lang = mem.lang
+
+    card_num = settings.payment_card_number or "6219-8619-XXXX-XXXX"
+    holder = settings.payment_card_holder or "Blu Bank"
+    admin_user = settings.admin_telegram_username or "@applify_support"
+    if lang == "fa":
+        txt = (
+            f"💳 <b>پرداخت کارت‌به‌کارت (بلوبانک)</b>\n"
+            f"• کد سفارش: <code>{order.id}</code>\n"
+            f"• شماره کارت: <code>{html.escape(card_num)}</code> ({html.escape(holder)})\n"
+            f"• مبلغ دقیق جهت تایید خودکار: <b>{order.payable_amount_toman:,} تومان</b>\n\n"
+            f"⚠️ لطفاً <b>دقیقاً همین مبلغ</b> را واریز کنید تا بلافاصله با پیامک بانک خودکار تایید شود.\n"
+            f"سپس عکس رسید یا کد پیگیری را همینجا بفرستید (یا به ادمین {html.escape(admin_user)} پیام دهید)."
+        )
+    else:
+        txt = (
+            f"💳 <b>Card-to-Card Payment (Blu Bank)</b>\n"
+            f"• Order ID: <code>{order.id}</code>\n"
+            f"• Card Number: <code>{html.escape(card_num)}</code> ({html.escape(holder)})\n"
+            f"• Exact Payable Amount: <b>{order.payable_amount_toman:,} Toman</b>\n\n"
+            f"⚠️ Please transfer the <b>exact amount above</b> for instant SMS auto-confirmation.\n"
+            f"Then send your receipt screenshot or tracking code here (or contact {html.escape(admin_user)})."
+        )
+    await message.answer(txt)
+
+
+@dp.callback_query(F.data.startswith("pay_admin:"))
+async def cb_pay_admin_action(callback: CallbackQuery, bot: Bot) -> None:
+    parts = callback.data.split(":", 2)
+    if len(parts) != 3:
+        await callback.answer()
+        return
+    action, order_id = parts[1], parts[2]
+    async with async_session_factory() as db:
+        if action == "approve":
+            order = await confirm_payment_order(db, order_id=order_id, source="admin_telegram")
+            status_txt = f"✅ سفارش <code>{order_id}</code> توسط ادمین تایید شد."
+            user_txt = f"✅ پرداخت شما توسط {settings.admin_telegram_username} تایید شد! (کد سفارش: <code>{order_id}</code>)"
+        else:
+            order = await reject_payment_order(db, order_id=order_id, source="admin_telegram")
+            status_txt = f"❌ سفارش <code>{order_id}</code> رد شد."
+            user_txt = f"❌ رسید پرداخت شما (<code>{order_id}</code>) تایید نشد. لطفاً با {settings.admin_telegram_username} تماس بگیرید."
+
+    await callback.answer("Done")
+    if callback.message:
+        try:
+            if callback.message.caption is not None:
+                await callback.message.edit_caption(caption=f"{callback.message.caption}\n\n{status_txt}")
+            else:
+                await callback.message.edit_text(f"{callback.message.text or ''}\n\n{status_txt}")
+        except Exception:
+            pass
+    if order and order.user_id.isdigit():
+        try:
+            await bot.send_message(int(order.user_id), user_txt)
+        except Exception:
+            pass
+
+
+@dp.message(F.photo)
+async def handle_payment_receipt_photo(message: Message, bot: Bot) -> None:
+    user_id = str(message.from_user.id)
+    username = f"@{message.from_user.username}" if message.from_user.username else (message.from_user.full_name or user_id)
+    photo_id = message.photo[-1].file_id
+    note = (message.caption or "").strip() or "Receipt photo"
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        order_id = await _forward_receipt_to_admin(bot, db, user_id, username, note, photo_file_id=photo_id)
+    msg = (
+        f"📩 رسید شما برای سفارش <code>{order_id}</code> ثبت و برای {html.escape(settings.admin_telegram_username)} ارسال شد.\n"
+        "به محض دریافت پیامک بانک یا تایید ادمین، به شما اطلاع داده می‌شود."
+        if lang == "fa"
+        else f"📩 Your receipt for <code>{order_id}</code> was forwarded to {html.escape(settings.admin_telegram_username)}. You will be notified once confirmed."
+    )
+    await message.answer(msg)
+
+
 @dp.message(F.document)
 async def handle_cv_upload(message: Message, bot: Bot) -> None:
     user_id = str(message.from_user.id)
@@ -1767,7 +1905,7 @@ async def quick_new_rec(message: Message) -> None:
 
 
 @dp.message(F.text)
-async def handle_text_step(message: Message) -> None:
+async def handle_text_step(message: Message, bot: Bot | None = None) -> None:
     user_id = str(message.from_user.id)
     text = (message.text or "").strip()
     async with async_session_factory() as db:
@@ -1778,6 +1916,17 @@ async def handle_text_step(message: Message) -> None:
         val = await validate_step_answer(step, text, lang=lang)
         if not val.is_valid:
             await message.answer(f"⚠️ {val.feedback}")
+            return
+
+        if step == "awaiting_payment_receipt":
+            username = f"@{message.from_user.username}" if getattr(message.from_user, "username", None) else user_id
+            order_id = await _forward_receipt_to_admin(bot, db, user_id, username, val.cleaned_value)
+            msg = (
+                f"📩 کد پیگیری/رسید شما برای سفارش <code>{order_id}</code> ثبت و برای {html.escape(settings.admin_telegram_username)} ارسال شد."
+                if lang == "fa"
+                else f"📩 Your receipt note for <code>{order_id}</code> was forwarded to {html.escape(settings.admin_telegram_username)}."
+            )
+            await message.answer(msg)
             return
 
         if step == "awaiting_country":

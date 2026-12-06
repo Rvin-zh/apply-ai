@@ -80,3 +80,21 @@ class BackgroundJob(Base):
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class PaymentOrder(Base):
+    """Card-to-Card (Iran / Blu Bank) payment order with unique Toman amount for SMS auto-matching."""
+
+    __tablename__ = "payment_orders"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)  # e.g. PAY-8F3A21
+    user_id: Mapped[str] = mapped_column(String(128), index=True)
+    plan_name: Mapped[str] = mapped_column(String(64), default="pro")
+    base_amount_toman: Mapped[int] = mapped_column(Integer)
+    payable_amount_toman: Mapped[int] = mapped_column(Integer, index=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)  # pending | confirmed | rejected
+    confirmation_source: Mapped[str] = mapped_column(String(32), default="")  # sms_webhook | admin_telegram | admin_api
+    sms_raw_text: Mapped[str] = mapped_column(Text, default="")
+    receipt_note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

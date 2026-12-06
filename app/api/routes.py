@@ -2,7 +2,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -10,13 +10,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.cost_control import BudgetExceededError, cost_tracker
-from app.db.models import BackgroundJob, UniversityKnowledge
+from app.db.models import BackgroundJob, PaymentOrder, UniversityKnowledge
 from app.db.session import get_db
 from app.schemas.facts import VerifiedFactBank
 from app.services.cv.parser import parse_cv_deterministic
 from app.services.drafting.agents import SectionedDraft
 from app.services.evaluator.scorer import check_cross_doc_coverage, score_alignment_deterministic
 from app.services.memory.store import build_prompt_context, get_or_create_memory, update_working_state, upsert_fact_slice
+from app.services.payments.card_to_card import (
+    confirm_payment_order,
+    create_payment_order,
+    match_sms_to_pending_order,
+    notify_telegram_chat,
+    reject_payment_order,
+)
 from app.services.recommender.service import generate_recommendation_document
 from app.services.rendering.pdf_renderer import render_document_pdf
 from app.services.search.logo_verifier import fetch_and_verify_university_header
@@ -186,3 +193,130 @@ async def get_job_status(job_id: str, db: AsyncSession = Depends(get_db)) -> dic
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
     return {"id": job.id, "status": job.status, "progress": job.progress, "result": job.result, "error": job.error}
+
+
+class CreatePaymentOrderRequest(BaseModel):
+    user_id: str
+    amount_toman: Optional[int] = None
+    plan_name: str = "pro"
+
+
+class SMSWebhookPayload(BaseModel):
+    sender: str = ""
+    from_: str = ""
+    text: str = ""
+    content: str = ""
+    msg: str = ""
+    message: str = ""
+
+
+def _require_secret(provided: str, expected: str, label: str) -> None:
+    if expected and provided != expected:
+        raise HTTPException(status_code=401, detail=f"Invalid {label}.")
+
+
+@router.post("/payments/orders")
+async def api_create_payment_order(req: CreatePaymentOrderRequest, db: AsyncSession = Depends(get_db)) -> dict:
+    order = await create_payment_order(db, user_id=req.user_id, base_amount_toman=req.amount_toman, plan_name=req.plan_name)
+    return {
+        "order_id": order.id,
+        "user_id": order.user_id,
+        "plan_name": order.plan_name,
+        "base_amount_toman": order.base_amount_toman,
+        "payable_amount_toman": order.payable_amount_toman,
+        "card_number": settings.payment_card_number,
+        "card_holder": settings.payment_card_holder,
+        "status": order.status,
+    }
+
+
+@router.post("/payments/sms-webhook")
+async def api_payment_sms_webhook(
+    payload: SMSWebhookPayload,
+    db: AsyncSession = Depends(get_db),
+    x_sms_token: str = Header(default=""),
+    token: str = Query(default=""),
+) -> dict:
+    _require_secret(x_sms_token or token, settings.payment_sms_webhook_secret, "SMS webhook token")
+    sms_text = payload.text or payload.content or payload.msg or payload.message
+    sender = payload.sender or payload.from_
+    order = await match_sms_to_pending_order(db, sms_text=sms_text, sender=sender)
+    if order is None:
+        return {"matched": False}
+    if order.user_id.isdigit():
+        await notify_telegram_chat(
+            order.user_id,
+            f"✅ پرداخت شما تایید شد! (کد سفارش: <code>{order.id}</code> | مبلغ: {order.payable_amount_toman:,} تومان)",
+        )
+    if settings.admin_telegram_chat_id:
+        await notify_telegram_chat(
+            settings.admin_telegram_chat_id,
+            f"🤖 <b>تایید خودکار با پیامک بلوبانک</b>\nسفارش: <code>{order.id}</code>\nکاربر: <code>{order.user_id}</code>\nمبلغ: <b>{order.payable_amount_toman:,} تومان</b>",
+        )
+    return {
+        "matched": True,
+        "order_id": order.id,
+        "user_id": order.user_id,
+        "amount_toman": order.payable_amount_toman,
+        "status": order.status,
+    }
+
+
+@router.get("/payments/pending")
+async def api_list_pending_payments(
+    db: AsyncSession = Depends(get_db),
+    x_admin_token: str = Header(default=""),
+) -> dict:
+    _require_secret(x_admin_token, settings.payment_admin_api_secret, "admin token")
+    rows = (
+        await db.execute(select(PaymentOrder).where(PaymentOrder.status == "pending").order_by(PaymentOrder.created_at.desc()))
+    ).scalars().all()
+    return {
+        "orders": [
+            {
+                "order_id": r.id,
+                "user_id": r.user_id,
+                "plan_name": r.plan_name,
+                "payable_amount_toman": r.payable_amount_toman,
+                "receipt_note": r.receipt_note,
+                "created_at": r.created_at.isoformat() if r.created_at else "",
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.post("/payments/{order_id}/confirm")
+async def api_confirm_payment(
+    order_id: str,
+    db: AsyncSession = Depends(get_db),
+    x_admin_token: str = Header(default=""),
+) -> dict:
+    _require_secret(x_admin_token, settings.payment_admin_api_secret, "admin token")
+    order = await confirm_payment_order(db, order_id=order_id, source="admin_api")
+    if order is None:
+        raise HTTPException(status_code=404, detail="Payment order not found.")
+    if order.user_id.isdigit():
+        await notify_telegram_chat(
+            order.user_id,
+            f"✅ پرداخت شما توسط ادمین تایید شد! (کد سفارش: <code>{order.id}</code> | مبلغ: {order.payable_amount_toman:,} تومان)",
+        )
+    return {"order_id": order.id, "user_id": order.user_id, "status": order.status, "confirmation_source": order.confirmation_source}
+
+
+@router.post("/payments/{order_id}/reject")
+async def api_reject_payment(
+    order_id: str,
+    db: AsyncSession = Depends(get_db),
+    x_admin_token: str = Header(default=""),
+) -> dict:
+    _require_secret(x_admin_token, settings.payment_admin_api_secret, "admin token")
+    order = await reject_payment_order(db, order_id=order_id, source="admin_api")
+    if order is None:
+        raise HTTPException(status_code=404, detail="Payment order not found.")
+    if order.user_id.isdigit():
+        await notify_telegram_chat(
+            order.user_id,
+            f"❌ رسید پرداخت شما (<code>{order.id}</code>) تایید نشد. لطفاً با {settings.admin_telegram_username} تماس بگیرید.",
+        )
+    return {"order_id": order.id, "user_id": order.user_id, "status": order.status}

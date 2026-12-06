@@ -316,3 +316,56 @@ def test_cv_parser_skips_academic_cv_header() -> None:
     assert _safe_applicant_name("Academic CV") == ""
     assert _person_file_stem("Academic CV", "12345") == "12345"
     assert _person_file_stem("Arvin Zaheri", "12345") == "Arvin_Zaheri"
+
+
+@pytest.mark.asyncio
+async def test_blu_bank_sms_parser_and_payment_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from httpx import ASGITransport, AsyncClient
+    from app.core.config import settings
+    from app.db.session import init_db
+    from app.main import app
+    from app.services.payments.card_to_card import parse_blu_bank_sms
+
+    # Parser unit checks
+    p_rial = parse_blu_bank_sms("بلوبانک\nواریز به حساب: ۲,۹۰۴,۱۲۰ ریال\nکد پیگیری: 981234")
+    assert p_rial is not None and p_rial.amount_toman == 290412 and p_rial.tracking_code == "981234"
+
+    p_toman = parse_blu_bank_sms("واریز مبلغ 290,515 تومان به حساب شما انجام شد")
+    assert p_toman is not None and p_toman.amount_toman == 290515
+
+    assert parse_blu_bank_sms("برداشت از حساب: ۲,۹۰۴,۱۲۰ ریال") is None
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings, "payment_sms_webhook_secret", "sms-secret")
+    monkeypatch.setattr(settings, "payment_admin_api_secret", "admin-secret")
+    monkeypatch.setattr(settings, "telegram_bot_token", "")
+    await init_db()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Create order -> SMS webhook matches exact unique Toman amount
+        o1 = (await client.post("/api/v1/payments/orders", json={"user_id": "u_sms", "amount_toman": 290000})).json()
+        amt1_rial = o1["payable_amount_toman"] * 10
+
+        unauth = await client.post("/api/v1/payments/sms-webhook", json={"text": f"واریز {amt1_rial} ریال"})
+        assert unauth.status_code == 401
+
+        wh = await client.post(
+            "/api/v1/payments/sms-webhook",
+            headers={"X-SMS-Token": "sms-secret"},
+            json={"sender": "BlueBank", "text": f"واریز به حساب: {amt1_rial:,} ریال"},
+        )
+        assert wh.status_code == 200
+        assert wh.json()["matched"] is True
+        assert wh.json()["order_id"] == o1["order_id"]
+
+        # 2. Create second order -> confirm manually via Admin API
+        o2 = (await client.post("/api/v1/payments/orders", json={"user_id": "u_admin", "amount_toman": 290000})).json()
+        assert (await client.get("/api/v1/payments/pending", headers={"X-Admin-Token": "wrong"})).status_code == 401
+        pend = await client.get("/api/v1/payments/pending", headers={"X-Admin-Token": "admin-secret"})
+        assert any(r["order_id"] == o2["order_id"] for r in pend.json()["orders"])
+
+        conf = await client.post(f"/api/v1/payments/{o2['order_id']}/confirm", headers={"X-Admin-Token": "admin-secret"})
+        assert conf.status_code == 200
+        assert conf.json()["status"] == "confirmed"
+        assert conf.json()["confirmation_source"] == "admin_api"
