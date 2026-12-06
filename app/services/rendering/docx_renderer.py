@@ -230,3 +230,158 @@ def render_recommendation_docx(
 
     doc.save(str(out_docx))
     return out_docx
+
+
+def render_academic_cv_docx(cv_data: dict, out_docx: Path) -> Path:
+    """Render a clean, ATS-safe academic CV as an editable .docx matching the PDF layout."""
+    out_docx.parent.mkdir(parents=True, exist_ok=True)
+    doc = Document()
+    for sec in doc.sections:
+        sec.top_margin = Inches(0.55)
+        sec.bottom_margin = Inches(0.55)
+        sec.left_margin = Inches(0.7)
+        sec.right_margin = Inches(0.7)
+
+    accent = RGBColor(0x1E, 0x3A, 0x5F)
+    muted = RGBColor(0x4B, 0x55, 0x63)
+
+    p_name = doc.add_paragraph()
+    p_name.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_name.paragraph_format.space_after = Pt(2)
+    r_name = p_name.add_run(cv_data.get("name") or "Applicant")
+    r_name.bold = True
+    r_name.font.name = "Calibri"
+    r_name.font.size = Pt(16)
+    r_name.font.color.rgb = accent
+
+    contact = (cv_data.get("contact") or "").strip()
+    if contact:
+        p_cnt = doc.add_paragraph()
+        p_cnt.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p_cnt.paragraph_format.space_after = Pt(6)
+        r_cnt = p_cnt.add_run(contact)
+        r_cnt.font.name = "Calibri"
+        r_cnt.font.size = Pt(9)
+        r_cnt.font.color.rgb = muted
+
+    for sec in cv_data.get("sections", []):
+        title = (sec.get("title") or "").strip()
+        entries = sec.get("entries", [])
+        if not title or not entries:
+            continue
+        p_hdr = doc.add_paragraph()
+        p_hdr.paragraph_format.space_before = Pt(8)
+        p_hdr.paragraph_format.space_after = Pt(3)
+        r_hdr = p_hdr.add_run(title.upper())
+        r_hdr.bold = True
+        r_hdr.font.name = "Calibri"
+        r_hdr.font.size = Pt(11)
+        r_hdr.font.color.rgb = accent
+        _add_bottom_border(p_hdr, "1E3A5F")
+
+        for ent in entries:
+            heading = (ent.get("heading") or "").strip()
+            subheading = (ent.get("subheading") or "").strip()
+            if heading or subheading:
+                p_ent = doc.add_paragraph()
+                p_ent.paragraph_format.space_before = Pt(3)
+                p_ent.paragraph_format.space_after = Pt(1)
+                if heading:
+                    r_h = p_ent.add_run(heading)
+                    r_h.bold = True
+                    r_h.font.name = "Calibri"
+                    r_h.font.size = Pt(10)
+                if subheading:
+                    sep = "  —  " if heading else ""
+                    r_sub = p_ent.add_run(f"{sep}{subheading}")
+                    r_sub.italic = True
+                    r_sub.font.name = "Calibri"
+                    r_sub.font.size = Pt(9.5)
+                    r_sub.font.color.rgb = muted
+            for b in ent.get("bullets", []):
+                if not str(b).strip():
+                    continue
+                p_b = doc.add_paragraph(style="List Bullet")
+                p_b.paragraph_format.space_before = Pt(0)
+                p_b.paragraph_format.space_after = Pt(1.5)
+                r_b = p_b.add_run(str(b).strip())
+                r_b.font.name = "Calibri"
+                r_b.font.size = Pt(9.5)
+
+    doc.save(str(out_docx))
+    return out_docx
+
+
+def render_document_docx(doc_dict: dict, out_docx: Path) -> Path:
+    """Render an SOP or formal academic document dictionary as an editable .docx."""
+    out_docx.parent.mkdir(parents=True, exist_ok=True)
+    doc = Document()
+    for sec in doc.sections:
+        sec.top_margin = Inches(0.65)
+        sec.bottom_margin = Inches(0.65)
+        sec.left_margin = Inches(0.85)
+        sec.right_margin = Inches(0.85)
+
+    meta = doc_dict.get("metadata", {})
+    sections = doc_dict.get("sections", {})
+    section_order = doc_dict.get("section_order", list(sections.keys()))
+    accent = RGBColor(0x1E, 0x3A, 0x5F)
+    muted = RGBColor(0x4B, 0x55, 0x63)
+
+    if meta.get("name"):
+        p_n = doc.add_paragraph()
+        p_n.paragraph_format.space_after = Pt(2)
+        r_n = p_n.add_run(meta["name"])
+        r_n.bold = True
+        r_n.font.name = "Calibri"
+        r_n.font.size = Pt(14)
+        r_n.font.color.rgb = accent
+    if meta.get("contact"):
+        p_c = doc.add_paragraph()
+        p_c.paragraph_format.space_after = Pt(4)
+        r_c = p_c.add_run(meta["contact"])
+        r_c.font.name = "Calibri"
+        r_c.font.size = Pt(9.5)
+        r_c.font.color.rgb = muted
+    if meta.get("title"):
+        p_t = doc.add_paragraph()
+        p_t.paragraph_format.space_before = Pt(4)
+        p_t.paragraph_format.space_after = Pt(6)
+        r_t = p_t.add_run(meta["title"])
+        r_t.bold = True
+        r_t.font.name = "Calibri"
+        r_t.font.size = Pt(12)
+        _add_bottom_border(p_t, "1E3A5F")
+
+    if meta.get("recipient"):
+        p_rec = doc.add_paragraph(meta["recipient"])
+        p_rec.paragraph_format.space_after = Pt(4)
+    if meta.get("salutation"):
+        p_sal = doc.add_paragraph(meta["salutation"])
+        p_sal.paragraph_format.space_after = Pt(6)
+
+    for key in section_order:
+        for para in sections.get(key, []):
+            text = str(para).strip()
+            if not text:
+                continue
+            p_body = doc.add_paragraph()
+            p_body.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            p_body.paragraph_format.space_after = Pt(6)
+            r_body = p_body.add_run(text)
+            r_body.font.name = "Calibri"
+            r_body.font.size = Pt(10.5)
+
+    if meta.get("signoff"):
+        p_so = doc.add_paragraph(meta["signoff"])
+        p_so.paragraph_format.space_before = Pt(8)
+        p_so.paragraph_format.space_after = Pt(2)
+    if meta.get("signature"):
+        p_sig = doc.add_paragraph()
+        r_sig = p_sig.add_run(meta["signature"])
+        r_sig.bold = True
+        r_sig.font.name = "Calibri"
+        r_sig.font.size = Pt(10.5)
+
+    doc.save(str(out_docx))
+    return out_docx

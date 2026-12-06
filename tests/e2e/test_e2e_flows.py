@@ -249,9 +249,13 @@ async def test_e2e_build_cv_from_scratch(tmp_path: Path, monkeypatch: pytest.Mon
 
     cb_pdf = _make_cb("render:cv")
     await cb_render_cv(cb_pdf)
-    assert cb_pdf.message.answer_document.called
-    doc_file = cb_pdf.message.answer_document.call_args[0][0]
-    pdf_bytes = doc_file.data
+    assert cb_pdf.message.answer_document.call_count == 2
+    sent_pdf = cb_pdf.message.answer_document.call_args_list[0][0][0]
+    sent_docx = cb_pdf.message.answer_document.call_args_list[1][0][0]
+    assert sent_pdf.filename == "CV_Arvin_Zaheri.pdf"
+    assert sent_docx.filename == "CV_Arvin_Zaheri.docx"
+
+    pdf_bytes = sent_pdf.data
     assert pdf_bytes.startswith(b"%PDF")
     out_pdf = tmp_path / "scratch_cv.pdf"
     out_pdf.write_bytes(pdf_bytes)
@@ -261,3 +265,10 @@ async def test_e2e_build_cv_from_scratch(tmp_path: Path, monkeypatch: pytest.Mon
     assert "18.97/20" in text
     assert "Python" in text
     assert "RAG QA System" in text
+
+    from docx import Document as DocxDocument
+
+    docx_doc = DocxDocument(io.BytesIO(sent_docx.data))
+    docx_text = "\n".join(p.text for p in docx_doc.paragraphs)
+    assert "Arvin Zaheri" in docx_text
+    assert "University of Kurdistan" in docx_text

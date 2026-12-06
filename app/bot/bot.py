@@ -39,7 +39,7 @@ from app.services.evaluator.scorer import evaluate_cv_comprehensive
 from app.services.memory.store import build_prompt_context, get_or_create_memory, update_working_state, upsert_fact_slice
 from app.services.recommender.prof_lookup import find_professor_email, lookup_professor_candidates
 from app.services.recommender.service import generate_recommendation_document
-from app.services.rendering.docx_renderer import render_recommendation_docx
+from app.services.rendering.docx_renderer import render_academic_cv_docx, render_document_docx, render_recommendation_docx
 from app.services.rendering.pdf_renderer import render_academic_cv_pdf, render_document_pdf
 from app.services.search.logo_verifier import fetch_and_verify_university_header
 from app.services.search.program_finder import discover_relevant_programmes
@@ -1051,6 +1051,14 @@ def sop_step_keyboard(lang: str, step_tag: str) -> InlineKeyboardMarkup:
     )
 
 
+def _person_file_stem(full_name: str, fallback: str) -> str:
+    """Build a clean, professional filename stem like 'Arvin_Zaheri' from the applicant's name."""
+    words = re.findall(r"[A-Za-z0-9]+", (full_name or "").strip())
+    if words:
+        return "_".join(w.capitalize() if w.isalpha() and w.islower() else w for w in words[:4])[:60]
+    return slugify(fallback) or "Applicant"
+
+
 async def _advance_to_sop_proof(message: Message, db: AsyncSession, mem: UserMemory, lang: str, edit: bool = False) -> None:
     bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
     update_working_state(mem, step="awaiting_sop_proof")
@@ -1122,9 +1130,11 @@ async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, use
         upsert_fact_slice(mem, "sop_themes_summary", plain[:300])
         update_working_state(mem, step="ready_to_render", turn_summary="Drafted SOP")
         await db.commit()
-        applicant_slug = slugify(bank.identity.full_name or user_id) or user_id
-        out_pdf = settings.outputs_dir / f"SOP_{applicant_slug}.pdf"
+        stem = _person_file_stem(bank.identity.full_name, user_id)
+        out_pdf = settings.outputs_dir / f"SOP_{stem}.pdf"
+        out_docx = settings.outputs_dir / f"SOP_{stem}.docx"
         render_document_pdf(doc_dict, out_pdf)
+        render_document_docx(doc_dict, out_docx)
         ready_msg = (
             f"✅ Statement of Purpose ready ({stats['total_words']} words)."
             if lang == "en"
@@ -1132,6 +1142,7 @@ async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, use
         )
         await status_msg.edit_text(ready_msg)
         await message.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
+        await message.answer_document(BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name))
     except BudgetExceededError as exc:
         await status_msg.edit_text(str(exc))
     except Exception as exc:
@@ -1557,17 +1568,20 @@ async def _finalize_recommendation(
         doc_dict, _, stats = await generate_recommendation_document(ctx, meta, user_id=user_id)
         update_working_state(mem, step="ready_to_render", turn_summary="Drafted Recommendation")
         await db.commit()
-        applicant_slug = slugify(bank.identity.full_name or user_id) or user_id
-        out_docx = settings.outputs_dir / f"Recommendation_Letter_{applicant_slug}.docx"
+        stem = _person_file_stem(bank.identity.full_name, user_id)
+        out_docx = settings.outputs_dir / f"Recommendation_Letter_{stem}.docx"
+        out_pdf = settings.outputs_dir / f"Recommendation_Letter_{stem}.pdf"
         render_recommendation_docx(doc_dict, out_docx, logo_path=home_logo)
+        render_document_pdf(doc_dict, out_pdf, logo_path=home_logo)
         ready_msg = (
             f"✅ Recommendation letter ready ({stats['total_words']} words).\n"
-            "Send this editable Word (.docx) file to your professor to review and sign."
+            "Both PDF and editable Word (.docx) files are attached for your professor."
             if lang == "en"
             else f"✅ توصیه‌نامه آماده شد ({stats['total_words']} کلمه).\n"
-            "این فایل قابل ویرایش Word (.docx) را برای بررسی و امضا برای استاد خود ارسال کنید."
+            "هر دو نسخه PDF و فایل قابل ویرایش Word (.docx) برای بررسی و امضا برای استاد ارسال می‌شوند."
         )
         await status_msg.edit_text(ready_msg)
+        await message.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
         await message.answer_document(BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name))
     except BudgetExceededError as exc:
         await status_msg.edit_text(str(exc))
@@ -1599,12 +1613,17 @@ async def cb_render_cv(callback: CallbackQuery) -> None:
             target_uni=mem.target_university,
             target_degrees=mem.target_degrees,
         )
-        out_pdf: Path = settings.outputs_dir / f"{user_id}_cv.pdf"
+        stem = _person_file_stem(full_cv.name or bank.identity.full_name, user_id)
+        out_pdf: Path = settings.outputs_dir / f"CV_{stem}.pdf"
+        out_docx: Path = settings.outputs_dir / f"CV_{stem}.docx"
         page_sz = "letter" if "letter" in (bank.cv_layout or "") else "a4"
         tgt_pages = 2 if "2page" in (bank.cv_layout or "") else 1
-        render_academic_cv_pdf(full_cv.model_dump(), out_pdf, page_size_name=page_sz, target_pages=tgt_pages)
+        cv_dict = full_cv.model_dump()
+        render_academic_cv_pdf(cv_dict, out_pdf, page_size_name=page_sz, target_pages=tgt_pages)
+        render_academic_cv_docx(cv_dict, out_docx)
         await wait_msg.delete()
         await callback.message.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
+        await callback.message.answer_document(BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name))
     finally:
         _RENDERING_USERS.discard(user_id)
 
