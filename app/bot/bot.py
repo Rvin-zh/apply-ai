@@ -32,12 +32,18 @@ from app.db.models import PaymentOrder, UniversityKnowledge, UserMemory
 from app.db.session import async_session_factory, init_db
 from app.i18n import t
 from app.schemas.facts import EducationEntry, ProjectEntry, RecommendationInputs, VerifiedFactBank
-from app.services.cv.enhancer import apply_cv_improvements, generate_structured_cv_layout, translate_ta_to_english, translate_volunteer_to_english
+from app.services.cv.enhancer import apply_cv_improvements, apply_user_doc_edit, generate_structured_cv_layout, translate_ta_to_english, translate_volunteer_to_english
 from app.services.cv.parser import parse_cv_deterministic
 from app.services.drafting.validator import validate_step_answer
 from app.services.evaluator.scorer import evaluate_cv_comprehensive
 from app.services.memory.store import build_prompt_context, get_or_create_memory, update_working_state, upsert_fact_slice
-from app.services.payments.card_to_card import confirm_payment_order, create_payment_order, reject_payment_order
+from app.services.payments.card_to_card import (
+    confirm_payment_order,
+    consume_wallet_credit,
+    create_payment_order,
+    get_wallet,
+    reject_payment_order,
+)
 from app.services.recommender.prof_lookup import find_professor_email, lookup_professor_candidates
 from app.services.recommender.service import generate_recommendation_document
 from app.services.rendering.docx_renderer import render_academic_cv_docx, render_document_docx, render_recommendation_docx
@@ -145,7 +151,28 @@ def actions_keyboard(lang: str, show_improve: bool = True, is_improved: bool = F
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _render_and_send_cv(mem: UserMemory, target_msg: Message) -> None:
+def _save_last_doc(mem: UserMemory, doc_type: str, doc_dict: dict, extra: dict | None = None) -> None:
+    fb = dict(mem.fact_bank or {})
+    last_docs = dict(fb.get("_last_docs") or {})
+    entry = dict(doc_dict)
+    if extra:
+        entry["_extra"] = extra
+    last_docs[doc_type] = entry
+    fb["_last_docs"] = last_docs
+    mem.fact_bank = fb
+
+
+def _doc_edit_keyboard(lang: str, doc_type: str) -> InlineKeyboardMarkup:
+    labels = {
+        "cv": ("✏️ ویرایش رزومه", "✏️ Edit CV"),
+        "sop": ("✏️ ویرایش SOP", "✏️ Edit SOP"),
+        "rec": ("✏️ ویرایش توصیه‌نامه", "✏️ Edit Recommendation"),
+    }
+    lbl = labels.get(doc_type, ("✏️ ویرایش", "✏️ Edit"))[0 if lang == "fa" else 1]
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=lbl, callback_data=f"edit_doc:{doc_type}")]])
+
+
+async def _render_and_send_cv(mem: UserMemory, target_msg: Message, db: AsyncSession | None = None) -> None:
     """Render both PDF and DOCX for the user's CV and send them with clean applicant-based filenames."""
     bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
     full_cv = await generate_structured_cv_layout(
@@ -160,10 +187,16 @@ async def _render_and_send_cv(mem: UserMemory, target_msg: Message) -> None:
     page_sz = "letter" if "letter" in (bank.cv_layout or "") else "a4"
     tgt_pages = 2 if "2page" in (bank.cv_layout or "") else 1
     cv_dict = full_cv.model_dump()
+    _save_last_doc(mem, "cv", cv_dict, extra={"page_sz": page_sz, "tgt_pages": tgt_pages, "stem": stem})
+    if db is not None:
+        await db.commit()
     await asyncio.to_thread(render_academic_cv_pdf, cv_dict, out_pdf, page_size_name=page_sz, target_pages=tgt_pages)
     await asyncio.to_thread(render_academic_cv_docx, cv_dict, out_docx)
     await target_msg.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
-    await target_msg.answer_document(BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name))
+    await target_msg.answer_document(
+        BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name),
+        reply_markup=_doc_edit_keyboard(mem.lang, "cv"),
+    )
 
 
 def build_cv_doc_dict(bank: VerifiedFactBank, mem: UserMemory) -> dict:
@@ -317,7 +350,7 @@ async def _send_score_card(
     else:
         await target_msg.answer(card[:4000], reply_markup=kb)
     if is_improved:
-        await _render_and_send_cv(mem, target_msg)
+        await _render_and_send_cv(mem, target_msg, db=db)
 
 
 def _user_has_cv(bank: VerifiedFactBank) -> bool:
@@ -427,7 +460,10 @@ def main_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
                     InlineKeyboardButton(text="✍️ نگارش SOP جدید", callback_data="flow:sop"),
                     InlineKeyboardButton(text="📨 نگارش توصیه‌نامه جدید", callback_data="flow:rec"),
                 ],
-                [InlineKeyboardButton(text="🌐 تغییر زبان (EN / FA)", callback_data="flow:lang")],
+                [
+                    InlineKeyboardButton(text="💳 کیف پول و خرید پکیج", callback_data="flow:wallet"),
+                    InlineKeyboardButton(text="🌐 تغییر زبان (EN / FA)", callback_data="flow:lang"),
+                ],
             ]
         )
     return InlineKeyboardMarkup(
@@ -438,7 +474,10 @@ def main_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="✍️ New SOP", callback_data="flow:sop"),
                 InlineKeyboardButton(text="📨 New Recommendation", callback_data="flow:rec"),
             ],
-            [InlineKeyboardButton(text="🌐 Switch Language (EN / FA)", callback_data="flow:lang")],
+            [
+                InlineKeyboardButton(text="💳 Wallet & Upgrade", callback_data="flow:wallet"),
+                InlineKeyboardButton(text="🌐 Switch Language (EN / FA)", callback_data="flow:lang"),
+            ],
         ]
     )
 
@@ -446,9 +485,9 @@ def main_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
 def _menu_text(lang: str, has_cv: bool) -> str:
     if lang == "fa":
         note = "✅ رزومه شما ثبت شده است." if has_cv else "ℹ️ توجه: برای نگارش <b>SOP</b> یا <b>توصیه‌نامه</b> ابتدا باید رزومه خود را آپلود کنید یا بسازید."
-        return f"🏠 <b>منوی اصلی ApplyAI</b>\n{note}\n\nاز دکمه‌های زیر یا دستورات <code>/new_cv</code>، <code>/new_sop</code> و <code>/new_rec</code> استفاده کنید:"
+        return f"🏠 <b>منوی اصلی ApplyAI</b>\n{note}\n\nاز دکمه‌های زیر یا دستورات <code>/new_cv</code>، <code>/new_sop</code>، <code>/new_rec</code> و <code>/wallet</code> استفاده کنید:"
     note = "✅ Your CV is loaded." if has_cv else "ℹ️ Note: To draft an <b>SOP</b> or <b>Recommendation Letter</b>, please upload or build your CV first."
-    return f"🏠 <b>ApplyAI Main Menu</b>\n{note}\n\nChoose an action below or use <code>/new_cv</code>, <code>/new_sop</code>, <code>/new_rec</code>:"
+    return f"🏠 <b>ApplyAI Main Menu</b>\n{note}\n\nChoose an action below or use <code>/new_cv</code>, <code>/new_sop</code>, <code>/new_rec</code>, and <code>/wallet</code>:"
 
 
 def persistent_reply_keyboard(lang: str = "fa") -> ReplyKeyboardMarkup:
@@ -457,12 +496,14 @@ def persistent_reply_keyboard(lang: str = "fa") -> ReplyKeyboardMarkup:
             [KeyboardButton(text="🏠 Main Menu"), KeyboardButton(text="🚀 Target Setup")],
             [KeyboardButton(text="📄 New CV"), KeyboardButton(text="📊 My Status")],
             [KeyboardButton(text="✍️ New SOP"), KeyboardButton(text="📨 New Recommendation")],
+            [KeyboardButton(text="💳 Wallet")],
         ]
     else:
         rows = [
             [KeyboardButton(text="🏠 منوی اصلی"), KeyboardButton(text="🚀 تنظیم هدف")],
             [KeyboardButton(text="📄 رزومه جدید"), KeyboardButton(text="📊 وضعیت من")],
             [KeyboardButton(text="✍️ SOP جدید"), KeyboardButton(text="📨 توصیه‌نامه جدید")],
+            [KeyboardButton(text="💳 کیف پول")],
         ]
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
@@ -1224,9 +1265,10 @@ async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, use
     try:
         doc_dict, plain, stats = await generate_sop_document(ctx, meta, user_id=user_id)
         upsert_fact_slice(mem, "sop_themes_summary", plain[:300])
+        stem = _person_file_stem(bank.identity.full_name, user_id)
+        _save_last_doc(mem, "sop", doc_dict, extra={"stem": stem})
         update_working_state(mem, step="ready_to_render", turn_summary="Drafted SOP")
         await db.commit()
-        stem = _person_file_stem(bank.identity.full_name, user_id)
         out_pdf = settings.outputs_dir / f"SOP_{stem}.pdf"
         out_docx = settings.outputs_dir / f"SOP_{stem}.docx"
         render_document_pdf(doc_dict, out_pdf)
@@ -1238,7 +1280,10 @@ async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, use
         )
         await status_msg.edit_text(ready_msg)
         await message.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
-        await message.answer_document(BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name))
+        await message.answer_document(
+            BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name),
+            reply_markup=_doc_edit_keyboard(lang, "sop"),
+        )
     except BudgetExceededError as exc:
         await status_msg.edit_text(str(exc))
     except Exception as exc:
@@ -1662,9 +1707,10 @@ async def _finalize_recommendation(
     }
     try:
         doc_dict, _, stats = await generate_recommendation_document(ctx, meta, user_id=user_id)
+        stem = _person_file_stem(bank.identity.full_name, user_id)
+        _save_last_doc(mem, "rec", doc_dict, extra={"stem": stem, "home_logo": home_logo or ""})
         update_working_state(mem, step="ready_to_render", turn_summary="Drafted Recommendation")
         await db.commit()
-        stem = _person_file_stem(bank.identity.full_name, user_id)
         out_docx = settings.outputs_dir / f"Recommendation_Letter_{stem}.docx"
         out_pdf = settings.outputs_dir / f"Recommendation_Letter_{stem}.pdf"
         render_recommendation_docx(doc_dict, out_docx, logo_path=home_logo)
@@ -1678,7 +1724,10 @@ async def _finalize_recommendation(
         )
         await status_msg.edit_text(ready_msg)
         await message.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
-        await message.answer_document(BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name))
+        await message.answer_document(
+            BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name),
+            reply_markup=_doc_edit_keyboard(lang, "rec"),
+        )
     except BudgetExceededError as exc:
         await status_msg.edit_text(str(exc))
     except Exception as exc:
@@ -1701,7 +1750,9 @@ async def cb_render_cv(callback: CallbackQuery) -> None:
 
         await callback.answer(t("rendering_wait", lang), show_alert=False)
         wait_msg = await callback.message.answer(t("rendering_wait", lang))
-        await _render_and_send_cv(mem, callback.message)
+        async with async_session_factory() as db2:
+            mem2 = await get_or_create_memory(db2, user_id)
+            await _render_and_send_cv(mem2, callback.message, db=db2)
         await wait_msg.delete()
     finally:
         _RENDERING_USERS.discard(user_id)
@@ -1758,18 +1809,46 @@ async def _forward_receipt_to_admin(
     return order.id
 
 
-@dp.message(Command("pay"))
-async def cmd_pay(message: Message) -> None:
-    user_id = str(message.from_user.id)
-    async with async_session_factory() as db:
-        mem = await get_or_create_memory(db, user_id)
-        order = await create_payment_order(db, user_id=user_id)
-        update_working_state(mem, step="awaiting_payment_receipt", turn_summary=f"Order={order.id}")
-        await db.commit()
-        lang = mem.lang
+def _wallet_text_and_kb(mem: UserMemory) -> tuple[str, InlineKeyboardMarkup]:
+    w = get_wallet(mem)
+    lang = mem.lang
+    if lang == "fa":
+        txt = (
+            f"💳 <b>کیف پول و اعتبار حساب شما</b>\n"
+            f"• رزومه (CV): <b>{w['cv']}</b> | ویرایش رزومه: <b>{w['cv_edits']}</b>\n"
+            f"• انگیزه‌نامه (SOP): <b>{w['sop']}</b> | ویرایش SOP: <b>{w['sop_edits']}</b>\n"
+            f"• توصیه‌نامه: <b>{w['rec']}</b> | ویرایش توصیه‌نامه: <b>{w['rec_edits']}</b>\n\n"
+            f"🎁 <b>پکیج کامل اپلای — ۳,۰۰۰,۰۰۰ تومان:</b>\n"
+            f"  ✅ ۱ رزومه کامل + ۳ ویرایش/بهینه‌سازی\n"
+            f"  ✅ ۱ انگیزه‌نامه (SOP) + ۳ ویرایش\n"
+            f"  ✅ ۲ توصیه‌نامه + ۳ ویرایش\n\n"
+            f"پشتیبانی: {html.escape(settings.admin_telegram_username)}"
+        )
+        btn = "💳 خرید / شارژ پکیج (۳ میلیون تومان)"
+    else:
+        txt = (
+            f"💳 <b>Your Wallet &amp; Credits</b>\n"
+            f"• CV: <b>{w['cv']}</b> | CV Edits: <b>{w['cv_edits']}</b>\n"
+            f"• SOP: <b>{w['sop']}</b> | SOP Edits: <b>{w['sop_edits']}</b>\n"
+            f"• Recommendation Letters: <b>{w['rec']}</b> | Rec Edits: <b>{w['rec_edits']}</b>\n\n"
+            f"🎁 <b>Full Apply Package — 3,000,000 Toman:</b>\n"
+            f"  ✅ 1 CV + 3 edits/improvements\n"
+            f"  ✅ 1 SOP + 3 edits\n"
+            f"  ✅ 2 Recommendation Letters + 3 edits\n\n"
+            f"Support: {html.escape(settings.admin_telegram_username)}"
+        )
+        btn = "💳 Buy / Top-up Package (3,000,000 Toman)"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=btn, callback_data="pay:buy_pro")]])
+    return txt, kb
 
-    card_num = settings.payment_card_number or "6219-8619-XXXX-XXXX"
-    holder = settings.payment_card_holder or "Blu Bank"
+
+async def _send_pay_invoice(db: AsyncSession, mem: UserMemory, target_msg: Message, edit: bool = False) -> None:
+    order = await create_payment_order(db, user_id=mem.user_id)
+    update_working_state(mem, step="awaiting_payment_receipt", turn_summary=f"Order={order.id}")
+    await db.commit()
+    lang = mem.lang
+    card_num = settings.payment_card_number or "6219-8618-4464-5951"
+    holder = settings.payment_card_holder or "فایق ظاهری"
     admin_user = settings.admin_telegram_username or "@applify_support"
     if lang == "fa":
         txt = (
@@ -1777,8 +1856,8 @@ async def cmd_pay(message: Message) -> None:
             f"• کد سفارش: <code>{order.id}</code>\n"
             f"• شماره کارت: <code>{html.escape(card_num)}</code> ({html.escape(holder)})\n"
             f"• مبلغ دقیق جهت تایید خودکار: <b>{order.payable_amount_toman:,} تومان</b>\n\n"
-            f"⚠️ لطفاً <b>دقیقاً همین مبلغ</b> را واریز کنید تا بلافاصله با پیامک بانک خودکار تایید شود.\n"
-            f"سپس عکس رسید یا کد پیگیری را همینجا بفرستید (یا به ادمین {html.escape(admin_user)} پیام دهید)."
+            f"⏱️ لطفاً <b>ظرف ۳۰ دقیقه آینده دقیقاً همین مبلغ</b> را واریز کنید تا پس از پیامک بانک خودکار در کیف پول شما ثبت شود.\n"
+            f"⚠️ اگر بیشتر از ۳۰ دقیقه گذشت یا با مبلغ متفاوت واریز کردید، حتماً تصویر رسید را همینجا یا به ادمین {html.escape(admin_user)} بفرستید."
         )
     else:
         txt = (
@@ -1786,10 +1865,72 @@ async def cmd_pay(message: Message) -> None:
             f"• Order ID: <code>{order.id}</code>\n"
             f"• Card Number: <code>{html.escape(card_num)}</code> ({html.escape(holder)})\n"
             f"• Exact Payable Amount: <b>{order.payable_amount_toman:,} Toman</b>\n\n"
-            f"⚠️ Please transfer the <b>exact amount above</b> for instant SMS auto-confirmation.\n"
-            f"Then send your receipt screenshot or tracking code here (or contact {html.escape(admin_user)})."
+            f"⏱️ Please transfer this <b>exact amount within 30 minutes</b> for instant SMS auto-confirmation.\n"
+            f"⚠️ After 30 minutes (or if the amount differs), send your receipt here or message admin {html.escape(admin_user)}."
         )
-    await message.answer(txt)
+    if edit:
+        await target_msg.edit_text(txt)
+    else:
+        await target_msg.answer(txt)
+
+
+@dp.message(Command("wallet"))
+async def cmd_wallet(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        txt, kb = _wallet_text_and_kb(mem)
+    await message.answer(txt, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "flow:wallet")
+async def cb_open_wallet(callback: CallbackQuery) -> None:
+    await callback.answer()
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        txt, kb = _wallet_text_and_kb(mem)
+    await callback.message.answer(txt, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "pay:buy_pro")
+async def cb_buy_pro(callback: CallbackQuery) -> None:
+    await callback.answer()
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        await _send_pay_invoice(db, mem, callback.message, edit=False)
+
+
+@dp.message(Command("pay"))
+async def cmd_pay(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        await _send_pay_invoice(db, mem, message, edit=False)
+
+
+@dp.callback_query(F.data.startswith("edit_doc:"))
+async def cb_edit_doc(callback: CallbackQuery) -> None:
+    await callback.answer()
+    doc_type = callback.data.split(":", 1)[1]
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        last_docs = (mem.fact_bank or {}).get("_last_docs") or {}
+        if doc_type not in last_docs:
+            msg = "⚠️ ابتدا این فایل را بسازید، سپس ویرایش کنید." if lang == "fa" else "⚠️ Please generate the document first before editing."
+            await callback.message.answer(msg)
+            return
+        update_working_state(mem, step=f"awaiting_doc_edit:{doc_type}")
+        await db.commit()
+    prompt = (
+        "✏️ دقیقاً چه بخش یا عبارتی را می‌خواهید تغییر دهید؟\n<i>پاسخ خود را تایپ و ارسال کنید (مثال: در پاراگراف دوم تمرکز را بیشتر روی پروژه RAG بگذار یا تاریخ پروژه اول را به 2024 تغییر بده).</i>"
+        if lang == "fa"
+        else "✏️ What exact change would you like to make?\n<i>Please type and send your edit request (example: emphasize the RAG project more in p2, or update the date to 2024).</i>"
+    )
+    await callback.message.answer(prompt)
 
 
 @dp.callback_query(F.data.startswith("pay_admin:"))
@@ -1904,6 +2045,11 @@ async def quick_new_rec(message: Message) -> None:
     await cmd_new_rec(message)
 
 
+@dp.message(F.text.in_({"💳 کیف پول", "💳 Wallet"}))
+async def quick_wallet(message: Message) -> None:
+    await cmd_wallet(message)
+
+
 @dp.message(F.text)
 async def handle_text_step(message: Message, bot: Bot | None = None) -> None:
     user_id = str(message.from_user.id)
@@ -1916,6 +2062,59 @@ async def handle_text_step(message: Message, bot: Bot | None = None) -> None:
         val = await validate_step_answer(step, text, lang=lang)
         if not val.is_valid:
             await message.answer(f"⚠️ {val.feedback}")
+            return
+
+        if step.startswith("awaiting_doc_edit:"):
+            doc_type = step.split(":", 1)[1]
+            last_docs = dict((mem.fact_bank or {}).get("_last_docs") or {})
+            doc_dict = last_docs.get(doc_type)
+            if not doc_dict:
+                update_working_state(mem, step="ready_to_render")
+                await db.commit()
+                await message.answer("⚠️ فایل قبلی پیدا نشد." if lang == "fa" else "⚠️ Previous document not found.")
+                return
+            wait = await message.answer(
+                "✏️ در حال اعمال ویرایش... لطفاً تا پایان تولید صبر کنید و در این مدت پیامی ارسال نکنید."
+                if lang == "fa"
+                else "✏️ Applying your edit... Please wait until generation finishes and do not send messages."
+            )
+            extra = doc_dict.get("_extra") or {}
+            clean_doc = {k: v for k, v in doc_dict.items() if k != "_extra"}
+            edited_doc = await apply_user_doc_edit(clean_doc, val.cleaned_value, user_id=user_id, doc_type=doc_type)
+            consume_wallet_credit(mem, f"{doc_type}_edits")
+            _save_last_doc(mem, doc_type, edited_doc, extra=extra)
+            update_working_state(mem, step="ready_to_render", turn_summary=f"Edited {doc_type}")
+            await db.commit()
+
+            stem = extra.get("stem") or _person_file_stem("", user_id)
+            if doc_type == "cv":
+                out_pdf = settings.outputs_dir / f"CV_{stem}.pdf"
+                out_docx = settings.outputs_dir / f"CV_{stem}.docx"
+                await asyncio.to_thread(
+                    render_academic_cv_pdf,
+                    edited_doc,
+                    out_pdf,
+                    page_size_name=extra.get("page_sz", "a4"),
+                    target_pages=int(extra.get("tgt_pages", 1)),
+                )
+                await asyncio.to_thread(render_academic_cv_docx, edited_doc, out_docx)
+            elif doc_type == "sop":
+                out_pdf = settings.outputs_dir / f"SOP_{stem}.pdf"
+                out_docx = settings.outputs_dir / f"SOP_{stem}.docx"
+                await asyncio.to_thread(render_document_pdf, edited_doc, out_pdf)
+                await asyncio.to_thread(render_document_docx, edited_doc, out_docx)
+            else:
+                out_pdf = settings.outputs_dir / f"Recommendation_Letter_{stem}.pdf"
+                out_docx = settings.outputs_dir / f"Recommendation_Letter_{stem}.docx"
+                logo = extra.get("home_logo") or None
+                await asyncio.to_thread(render_document_pdf, edited_doc, out_pdf, logo_path=logo)
+                await asyncio.to_thread(render_recommendation_docx, edited_doc, out_docx, logo_path=logo)
+            await wait.delete()
+            await message.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
+            await message.answer_document(
+                BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name),
+                reply_markup=_doc_edit_keyboard(lang, doc_type),
+            )
             return
 
         if step == "awaiting_payment_receipt":
@@ -2279,6 +2478,8 @@ async def main() -> None:
             BotCommand(command="improve", description="بهینه‌سازی مرحله‌ای رزومه"),
             BotCommand(command="new_sop", description="نگارش انگیزه‌نامه حرفه‌ای (SOP)"),
             BotCommand(command="new_rec", description="نگارش توصیه‌نامه استاد (فایل Word)"),
+            BotCommand(command="wallet", description="کیف پول و خرید پکیج اپلای"),
+            BotCommand(command="pay", description="پرداخت کارت‌به‌کارت بلوبانک"),
             BotCommand(command="status", description="مشاهده وضعیت پروفایل و مدارک من"),
             BotCommand(command="lang", description="تغییر زبان ربات (فارسی / English)"),
         ]

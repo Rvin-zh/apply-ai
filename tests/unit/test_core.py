@@ -320,20 +320,27 @@ def test_cv_parser_skips_academic_cv_header() -> None:
 
 @pytest.mark.asyncio
 async def test_blu_bank_sms_parser_and_payment_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timedelta, timezone
     from httpx import ASGITransport, AsyncClient
+    from sqlalchemy import select
     from app.core.config import settings
-    from app.db.session import init_db
+    from app.db.models import PaymentOrder
+    from app.db.session import async_session_factory, init_db
     from app.main import app
-    from app.services.payments.card_to_card import parse_blu_bank_sms
+    from app.services.memory.store import get_or_create_memory
+    from app.services.payments.card_to_card import get_wallet, parse_blu_bank_sms
 
-    # Parser unit checks
-    p_rial = parse_blu_bank_sms("بلوبانک\nواریز به حساب: ۲,۹۰۴,۱۲۰ ریال\nکد پیگیری: 981234")
-    assert p_rial is not None and p_rial.amount_toman == 290412 and p_rial.tracking_code == "981234"
+    # Parser unit checks (Persian numerals, dots like 3.000.000, commas, Rial with extra 0)
+    p_rial = parse_blu_bank_sms("بلوبانک\nواریز به حساب: ۳۰.۰۰۴.۱۲۰ ریال\nکد پیگیری: 981234")
+    assert p_rial is not None and p_rial.amount_toman == 3000412 and p_rial.tracking_code == "981234"
 
-    p_toman = parse_blu_bank_sms("واریز مبلغ 290,515 تومان به حساب شما انجام شد")
-    assert p_toman is not None and p_toman.amount_toman == 290515
+    p_dot_toman = parse_blu_bank_sms("واریز مبلغ 3.000.515 تومان به حساب شما انجام شد")
+    assert p_dot_toman is not None and p_dot_toman.amount_toman == 3000515
 
-    assert parse_blu_bank_sms("برداشت از حساب: ۲,۹۰۴,۱۲۰ ریال") is None
+    p_dot_rial_nounit = parse_blu_bank_sms("بلوبانک\nواریز +30.006.100")
+    assert p_dot_rial_nounit is not None and p_dot_rial_nounit.amount_toman == 3000610
+
+    assert parse_blu_bank_sms("برداشت از حساب: ۳۰.۰۰۴.۱۲۰ ریال") is None
 
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     monkeypatch.setattr(settings, "payment_sms_webhook_secret", "sms-secret")
@@ -343,24 +350,46 @@ async def test_blu_bank_sms_parser_and_payment_api(tmp_path: Path, monkeypatch: 
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Create order -> SMS webhook matches exact unique Toman amount
-        o1 = (await client.post("/api/v1/payments/orders", json={"user_id": "u_sms", "amount_toman": 290000})).json()
-        amt1_rial = o1["payable_amount_toman"] * 10
+        # 1. Default 3M Toman order -> generates unique amount > 3,000,000 & SMS webhook auto-confirms Rial (extra 0)
+        o1 = (await client.post("/api/v1/payments/orders", json={"user_id": "u_sms"})).json()
+        assert o1["base_amount_toman"] == 3_000_000
+        assert o1["payable_amount_toman"] > 3_000_000
+        amt1_rial_dotted = f"{o1['payable_amount_toman'] * 10:,}".replace(",", ".")
 
-        unauth = await client.post("/api/v1/payments/sms-webhook", json={"text": f"واریز {amt1_rial} ریال"})
+        unauth = await client.post("/api/v1/payments/sms-webhook", json={"text": f"واریز {amt1_rial_dotted} ریال"})
         assert unauth.status_code == 401
 
         wh = await client.post(
             "/api/v1/payments/sms-webhook",
             headers={"X-SMS-Token": "sms-secret"},
-            json={"sender": "BlueBank", "text": f"واریز به حساب: {amt1_rial:,} ریال"},
+            json={"sender": "BlueBank", "text": f"واریز به حساب: {amt1_rial_dotted} ریال"},
         )
         assert wh.status_code == 200
         assert wh.json()["matched"] is True
         assert wh.json()["order_id"] == o1["order_id"]
 
-        # 2. Create second order -> confirm manually via Admin API
-        o2 = (await client.post("/api/v1/payments/orders", json={"user_id": "u_admin", "amount_toman": 290000})).json()
+        # Verify wallet credits granted (1 CV + 3 edits, 1 SOP + 3 edits, 2 Recs + 3 edits)
+        async with async_session_factory() as db:
+            mem = await get_or_create_memory(db, "u_sms")
+            w = get_wallet(mem)
+            assert w == {"cv": 1, "cv_edits": 3, "sop": 1, "sop_edits": 3, "rec": 2, "rec_edits": 3}
+
+        # 2. Expired (> 30 min) order is NOT auto-confirmed by SMS webhook
+        o_old = (await client.post("/api/v1/payments/orders", json={"user_id": "u_expired"})).json()
+        async with async_session_factory() as db:
+            po = (await db.execute(select(PaymentOrder).where(PaymentOrder.id == o_old["order_id"]))).scalar_one()
+            po.created_at = datetime.now(timezone.utc) - timedelta(minutes=35)
+            await db.commit()
+        wh_old = await client.post(
+            "/api/v1/payments/sms-webhook",
+            headers={"X-SMS-Token": "sms-secret"},
+            json={"sender": "BlueBank", "text": f"واریز {o_old['payable_amount_toman'] * 10} ریال"},
+        )
+        assert wh_old.status_code == 200
+        assert wh_old.json()["matched"] is False
+
+        # 3. Manual Admin API confirmation works even after 30m and grants wallet credits
+        o2 = (await client.post("/api/v1/payments/orders", json={"user_id": "u_admin"})).json()
         assert (await client.get("/api/v1/payments/pending", headers={"X-Admin-Token": "wrong"})).status_code == 401
         pend = await client.get("/api/v1/payments/pending", headers={"X-Admin-Token": "admin-secret"})
         assert any(r["order_id"] == o2["order_id"] for r in pend.json()["orders"])

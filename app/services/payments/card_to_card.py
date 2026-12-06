@@ -1,7 +1,7 @@
 """Blu Bank Card-to-Card payment orders, SMS parser, and Telegram notifications."""
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import random
 import re
 import uuid
@@ -11,12 +11,50 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.db.models import PaymentOrder
+from app.db.models import PaymentOrder, UserMemory
 from app.services.memory.store import get_or_create_memory
 
 _DIGIT_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 _DEBIT_WORDS = ("برداشت", "انتقال از حساب", "خرید", "کسر")
 _DEPOSIT_CUES = ("واریز", "انتقال به حساب", "دریافت", "نشست", "مبلغ", "+")
+
+PRO_PACKAGE_CREDITS: dict[str, int] = {
+    "cv": 1,
+    "cv_edits": 3,
+    "sop": 1,
+    "sop_edits": 3,
+    "rec": 2,
+    "rec_edits": 3,
+}
+
+
+def get_wallet(mem: UserMemory) -> dict[str, int]:
+    """Read current credit balances from UserMemory.fact_bank['_wallet']."""
+    raw = (mem.fact_bank or {}).get("_wallet") or {}
+    return {k: int(raw.get(k, 0)) for k in PRO_PACKAGE_CREDITS}
+
+
+def grant_pro_package(mem: UserMemory) -> dict[str, int]:
+    """Add 3M Toman Pro package credits to UserMemory wallet."""
+    fb = dict(mem.fact_bank or {})
+    wallet = get_wallet(mem)
+    for k, v in PRO_PACKAGE_CREDITS.items():
+        wallet[k] = wallet.get(k, 0) + v
+    fb["_wallet"] = wallet
+    mem.fact_bank = fb
+    return wallet
+
+
+def consume_wallet_credit(mem: UserMemory, key: str) -> bool:
+    """Decrement a wallet credit if > 0, returning True when consumed."""
+    fb = dict(mem.fact_bank or {})
+    wallet = get_wallet(mem)
+    if wallet.get(key, 0) <= 0:
+        return False
+    wallet[key] -= 1
+    fb["_wallet"] = wallet
+    mem.fact_bank = fb
+    return True
 
 
 @dataclass
@@ -36,10 +74,10 @@ def parse_blu_bank_sms(sms_text: str, sender: str = "") -> ParsedDeposit | None:
     if not any(c in norm for c in _DEPOSIT_CUES):
         return None
 
-    # Prefer explicit currency match first
+    # Prefer explicit currency match first (supports comma, Persian separator, and dots like 3.000.412)
     unit = ""
     raw_amount = 0
-    m = re.search(r"([+]?\s*[\d,٬]+)\s*(ریال|ريال|IRR|تومان|تومن)", norm, re.IGNORECASE)
+    m = re.search(r"([+]?\s*[\d,٬.]+)\s*(ریال|ريال|IRR|تومان|تومن)", norm, re.IGNORECASE)
     if m:
         digits = re.sub(r"[^\d]", "", m.group(1))
         if digits:
@@ -47,8 +85,8 @@ def parse_blu_bank_sms(sms_text: str, sender: str = "") -> ParsedDeposit | None:
             u_raw = m.group(2).lower()
             unit = "rial" if u_raw in ("ریال", "ريال", "irr") else "toman"
     else:
-        # Fallback: first multi-digit amount (e.g. "+2,904,120" or "مبلغ 290,412")
-        for num_m in re.finditer(r"[+]?\s*(\d[\d,٬]{3,})", norm):
+        # Fallback: first multi-digit amount (e.g. "+30.004.120" or "مبلغ 3.000.412")
+        for num_m in re.finditer(r"[+]?\s*(\d[\d,٬.]{3,})", norm):
             digits = re.sub(r"[^\d]", "", num_m.group(1))
             if digits and len(digits) >= 5:
                 raw_amount = int(digits)
@@ -61,10 +99,13 @@ def parse_blu_bank_sms(sms_text: str, sender: str = "") -> ParsedDeposit | None:
         amount_toman = raw_amount // 10
     elif unit == "toman":
         amount_toman = raw_amount
-    elif raw_amount >= 100_000 and raw_amount % 10 == 0:
-        # Blu Bank sends amounts in Rials by default
+    elif raw_amount >= 10_000_000 and raw_amount % 10 == 0:
+        # Blu Bank sends amounts in Rials by default (extra 0)
         amount_toman = raw_amount // 10
         unit = "rial"
+    elif raw_amount >= 100_000 and raw_amount % 10 == 0:
+        amount_toman = raw_amount // 10
+        unit = "ambiguous"
     else:
         amount_toman = raw_amount
         unit = "ambiguous"
@@ -122,6 +163,7 @@ async def confirm_payment_order(
     order.confirmed_at = datetime.now(timezone.utc)
 
     mem = await get_or_create_memory(db, order.user_id)
+    grant_pro_package(mem)
     rules = [r for r in (mem.user_rules or []) if not r.startswith("paid_plan=")]
     rules.append(f"paid_plan={order.plan_name}")
     mem.user_rules = rules[:10]
@@ -152,13 +194,20 @@ async def match_sms_to_pending_order(db: AsyncSession, sms_text: str, sender: st
     if parsed.unit == "ambiguous" and parsed.raw_amount != parsed.amount_toman:
         candidates.append(parsed.raw_amount)
 
-    order = (
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=30)
+    orders = (
         await db.execute(
             select(PaymentOrder)
             .where(PaymentOrder.status == "pending", PaymentOrder.payable_amount_toman.in_(candidates))
             .order_by(PaymentOrder.created_at.desc())
         )
-    ).scalar_one_or_none()
+    ).scalars().all()
+    order = None
+    for cand in orders:
+        created = cand.created_at.replace(tzinfo=timezone.utc) if cand.created_at and cand.created_at.tzinfo is None else cand.created_at
+        if created is not None and created >= cutoff:
+            order = cand
+            break
     if order is None:
         return None
     return await confirm_payment_order(db, order.id, source="sms_webhook", sms_raw_text=sms_text)

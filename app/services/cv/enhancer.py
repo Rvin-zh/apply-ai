@@ -173,6 +173,7 @@ async def generate_structured_cv_layout(
     user_id: str,
     target_uni: str = "",
     target_degrees: list[str] | None = None,
+    uni_requirements: list[str] | None = None,
 ) -> FullAcademicCV:
     """Build a full, rich, academic CV layout preserving all verified details, dates, coursework, and bullets."""
     contact = " | ".join(
@@ -327,3 +328,64 @@ async def generate_structured_cv_layout(
     except Exception:
         pass
     return cv_draft
+
+
+class EditedDocSection(BaseModel):
+    sections: dict[str, list[str]] = Field(description="Updated section_key -> list of edited English paragraphs/items.")
+
+
+async def apply_user_doc_edit(
+    doc_dict: dict,
+    user_instruction: str,
+    user_id: str,
+    doc_type: str = "sop",
+) -> dict:
+    """Apply a user's free-text edit instruction to a CV, SOP, or Recommendation Letter dict."""
+    updated = dict(doc_dict)
+    instr = (user_instruction or "").strip()
+    if not instr:
+        return updated
+    if not (settings.openai_api_key or settings.gemini_api_key):
+        return updated
+
+    try:
+        cost_tracker.check_budget(user_id)
+        if doc_type == "cv":
+            agent = Agent(
+                settings.llm_default_model,
+                output_type=FullAcademicCV,
+                system_prompt=(
+                    "You are an academic CV editor. Apply ONLY the user's requested edit to this structured CV JSON "
+                    "(in clean, ASCII academic English). Keep all other verified dates, GPAs, links, and bullets intact. "
+                    "Never invent facts not in the CV or user instruction."
+                ),
+            )
+            res = await asyncio.wait_for(
+                agent.run(f"User Edit Request:\n{instr}\n\nCurrent CV JSON:\n{updated}"),
+                timeout=35.0,
+            )
+            u = res.usage
+            cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
+            return res.output.model_dump() if res.output and res.output.sections else updated
+
+        agent = Agent(
+            settings.llm_default_model,
+            output_type=EditedDocSection,
+            system_prompt=(
+                f"You are editing an academic {doc_type.upper()} document. Apply the user's requested change cleanly in natural, "
+                "human-sounding academic English (ASCII only, zero AI buzzwords, zero em-dashes). "
+                "Preserve exact section keys (e.g. p1, p2, ...) and never invent unverified facts."
+            ),
+        )
+        res = await asyncio.wait_for(
+            agent.run(f"User Edit Request:\n{instr}\n\nCurrent Sections:\n{updated.get('sections', {})}"),
+            timeout=35.0,
+        )
+        u = res.usage
+        cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
+        if res.output and res.output.sections:
+            updated["sections"] = res.output.sections
+            updated["section_order"] = list(res.output.sections.keys())
+    except Exception:
+        pass
+    return updated

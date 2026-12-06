@@ -1,9 +1,13 @@
 """Card-to-Card (Blu Bank) payment service and SMS parser."""
 
 from app.services.payments.card_to_card import (
+    PRO_PACKAGE_CREDITS,
     ParsedDeposit,
     confirm_payment_order,
+    consume_wallet_credit,
     create_payment_order,
+    get_wallet,
+    grant_pro_package,
     match_sms_to_pending_order,
     notify_telegram_chat,
     parse_blu_bank_sms,
@@ -11,9 +15,13 @@ from app.services.payments.card_to_card import (
 )
 
 __all__ = [
+    "PRO_PACKAGE_CREDITS",
     "ParsedDeposit",
     "confirm_payment_order",
+    "consume_wallet_credit",
     "create_payment_order",
+    "get_wallet",
+    "grant_pro_package",
     "match_sms_to_pending_order",
     "notify_telegram_chat",
     "parse_blu_bank_sms",

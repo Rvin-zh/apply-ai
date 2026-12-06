@@ -46,7 +46,7 @@ class Settings(BaseSettings):
     payment_admin_api_secret: str = ""
     admin_telegram_username: str = "@applify_support"
     admin_telegram_chat_id: str = ""
-    payment_default_amount_toman: int = 290000
+    payment_default_amount_toman: int = 3_000_000
 
     data_dir: Path = Path("./data")
 
