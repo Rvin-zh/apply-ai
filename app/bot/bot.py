@@ -31,7 +31,7 @@ from app.core.logging import logger
 from app.db.models import UniversityKnowledge, UserMemory
 from app.db.session import async_session_factory, init_db
 from app.i18n import t
-from app.schemas.facts import EducationEntry, RecommendationInputs, VerifiedFactBank
+from app.schemas.facts import EducationEntry, ProjectEntry, RecommendationInputs, VerifiedFactBank
 from app.services.cv.enhancer import apply_cv_improvements, generate_structured_cv_layout, translate_ta_to_english, translate_volunteer_to_english
 from app.services.cv.parser import parse_cv_deterministic
 from app.services.drafting.validator import validate_step_answer
@@ -295,8 +295,95 @@ def _user_has_cv(bank: VerifiedFactBank) -> bool:
         or bank.projects
         or bank.work_experience
         or bank.research_experience
+        or bank.skills
         or (bank.raw_cv_text or "").strip()
     )
+
+
+_FA_DIGIT_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def _parse_scratch_identity(text: str, bank: VerifiedFactBank) -> None:
+    norm = text.translate(_FA_DIGIT_MAP)
+    email_m = re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", norm)
+    if email_m:
+        bank.identity.email = email_m.group(0).strip()
+        norm = norm.replace(email_m.group(0), "")
+    phone_m = re.search(r"\+?\d[\d\s\-()]{7,16}\d", norm)
+    if phone_m:
+        bank.identity.phone = phone_m.group(0).strip()
+        norm = norm.replace(phone_m.group(0), "")
+    for u in re.findall(r"(?:https?://)?(?:github\.com|linkedin\.com|scholar\.google\.com)/\S+", norm, re.IGNORECASE):
+        full_u = u if u.startswith("http") else f"https://{u}"
+        if "github.com" in full_u.lower():
+            bank.identity.github = full_u
+        elif "linkedin.com" in full_u.lower():
+            bank.identity.linkedin = full_u
+        elif "scholar.google" in full_u.lower():
+            bank.identity.scholar = full_u
+        norm = norm.replace(u, "")
+    parts = [p.strip(" -|،,") for p in re.split(r"[,،\n|]+", norm) if p.strip(" -|،,")]
+    if parts:
+        bank.identity.full_name = parts[0]
+    if len(parts) > 1:
+        loc = parts[1]
+        bank.identity.city_country = "Tehran, Iran" if loc == "تهران" else loc
+    bank.raw_cv_text = f"{bank.raw_cv_text}\nIdentity: {text}".strip()
+
+
+def _parse_scratch_education(text: str, bank: VerifiedFactBank) -> None:
+    norm = text.translate(_FA_DIGIT_MAP)
+    gpa, scale, thesis, year = "", "20", "", ""
+    gpa_m = re.search(r"(?:gpa|معدل)?\s*:?\s*(\d{1,2}(?:\.\d{1,2})?)\s*(?:/|از|out of)\s*(\d{1,2}(?:\.\d+)?)", norm, re.IGNORECASE)
+    if gpa_m:
+        gpa, scale = gpa_m.group(1), gpa_m.group(2)
+        norm = norm[: gpa_m.start()] + " " + norm[gpa_m.end() :]
+    thesis_m = re.search(r"(?:thesis|پایان‌نامه|پروژه نهایی)\s*:?\s*([^,|،\n]+)", norm, re.IGNORECASE)
+    if thesis_m:
+        thesis = thesis_m.group(1).strip()
+        norm = norm[: thesis_m.start()] + " " + norm[thesis_m.end() :]
+    year_m = re.search(r"\b((?:19|20)\d{2}|1[34]\d{2})\b", norm)
+    if year_m:
+        year = year_m.group(1)
+        norm = norm[: year_m.start()] + " " + norm[year_m.end() :]
+    parts = [p.strip(" -|،,") for p in re.split(r"[,،\n|]+", norm) if p.strip(" -|،,")]
+    degree_major = parts[0] if parts else text.strip()
+    university = parts[1] if len(parts) > 1 else ""
+    bank.education.append(
+        EducationEntry(
+            degree=degree_major,
+            university=university,
+            end_date=year,
+            gpa=gpa,
+            scale=scale,
+            thesis_title=thesis,
+        )
+    )
+    bank.raw_cv_text = f"{bank.raw_cv_text}\nEducation: {text}".strip()
+
+
+def _parse_scratch_skills(text: str, bank: VerifiedFactBank) -> None:
+    if "|" in text:
+        skill_part, lang_part = text.split("|", 1)
+        langs = [x.strip() for x in re.split(r"[,،]+", lang_part) if x.strip()]
+        bank.languages = list(dict.fromkeys([*bank.languages, *langs]))
+    else:
+        skill_part = text
+    skills = [x.strip() for x in re.split(r"[,،]+", skill_part) if x.strip()]
+    bank.skills = list(dict.fromkeys([*bank.skills, *skills]))
+    bank.raw_cv_text = f"{bank.raw_cv_text}\nSkills & Languages: {text}".strip()
+
+
+def _parse_scratch_projects(text: str, bank: VerifiedFactBank) -> None:
+    items = [re.sub(r"^(?:\d+[).]\s*|[-•]\s*)", "", p.strip()) for p in re.split(r"[|\n]+", text) if p.strip()]
+    for item in items:
+        url_m = re.search(r"(?:https?://)?github\.com/\S+", item, re.IGNORECASE)
+        url = ""
+        if url_m:
+            u = url_m.group(0)
+            url = u if u.startswith("http") else f"https://{u}"
+        bank.projects.append(ProjectEntry(title=item[:120], verified_outcome=item, url=url))
+    bank.raw_cv_text = f"{bank.raw_cv_text}\nProjects & Experience: {text}".strip()
 
 
 def main_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
@@ -656,9 +743,21 @@ async def cb_cv_flow(callback: CallbackQuery) -> None:
             await db.commit()
             await callback.message.edit_text("📄 Send your CV (PDF or DOCX)." if lang == "en" else "📄 فایل رزومه (PDF یا DOCX) را ارسال کنید.")
         else:
-            update_working_state(mem, step="awaiting_ta")
+            update_working_state(mem, step="awaiting_scratch_identity")
             await db.commit()
-            await callback.message.edit_text(t("ask_ta", lang), reply_markup=yes_no_keyboard(lang, "ta"))
+            await callback.message.edit_text(t("ask_scratch_identity", lang))
+
+
+@dp.callback_query(F.data == "scratch:skip_projects")
+async def cb_scratch_skip_projects(callback: CallbackQuery) -> None:
+    await callback.answer()
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        update_working_state(mem, step="awaiting_ta", turn_summary="ScratchProjects=Skipped")
+        await db.commit()
+        await callback.message.edit_text(t("ask_ta", lang), reply_markup=yes_no_keyboard(lang, "ta"))
 
 
 @dp.callback_query(F.data.startswith("ta:"))
@@ -786,7 +885,6 @@ async def cb_improve_cv(callback: CallbackQuery) -> None:
         update_working_state(mem, step="awaiting_cv_improvements", turn_summary=f"q_total={len(mem.pending_fields)}")
         await db.commit()
         await _ask_next_improve_question(db, mem, callback.message, edit=False)
-    await callback.answer()
 
 
 @dp.callback_query(F.data == "improve:skip")
@@ -1583,6 +1681,43 @@ async def handle_text_step(message: Message) -> None:
                 inline_keyboard=[[InlineKeyboardButton(text=f"🎓 {prog}", callback_data=f"prog:{i}")] for i, prog in enumerate(programs)]
             )
             await status_msg.edit_text(t("pick_program", lang, university=mem.target_university), reply_markup=kb)
+            return
+
+        if step == "awaiting_scratch_identity":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            _parse_scratch_identity(val.cleaned_value, bank)
+            mem.fact_bank = bank.model_dump()
+            update_working_state(mem, step="awaiting_scratch_education", turn_summary="ScratchIdentity=OK")
+            await db.commit()
+            await message.answer(t("ask_scratch_education", lang))
+            return
+
+        if step == "awaiting_scratch_education":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            _parse_scratch_education(val.cleaned_value, bank)
+            mem.fact_bank = bank.model_dump()
+            update_working_state(mem, step="awaiting_scratch_skills", turn_summary="ScratchEdu=OK")
+            await db.commit()
+            await message.answer(t("ask_scratch_skills", lang))
+            return
+
+        if step == "awaiting_scratch_skills":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            _parse_scratch_skills(val.cleaned_value, bank)
+            mem.fact_bank = bank.model_dump()
+            update_working_state(mem, step="awaiting_scratch_projects", turn_summary="ScratchSkills=OK")
+            await db.commit()
+            await message.answer(t("ask_scratch_projects", lang), reply_markup=skip_keyboard(lang, "scratch:skip_projects"))
+            return
+
+        if step == "awaiting_scratch_projects":
+            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+            if not val.is_negative_skip:
+                _parse_scratch_projects(val.cleaned_value, bank)
+                mem.fact_bank = bank.model_dump()
+            update_working_state(mem, step="awaiting_ta", turn_summary=f"ScratchProjects={len(bank.projects)}")
+            await db.commit()
+            await message.answer(t("ask_ta", lang), reply_markup=yes_no_keyboard(lang, "ta"))
             return
 
         if step == "awaiting_ta_details":

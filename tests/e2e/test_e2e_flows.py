@@ -176,3 +176,88 @@ async def test_e2e_telegram_bot_bilingual_flow() -> None:
         assert mem.lang == "fa"
         assert mem.fact_bank["ta_experience"]["has_ta"] is True
         assert mem.fact_bank["volunteer_work"]["has_volunteer"] is False
+
+
+@pytest.mark.asyncio
+async def test_e2e_build_cv_from_scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.bot.bot import _user_has_cv, cb_cv_flow, cb_render_cv, handle_text_step
+    from app.schemas.facts import VerifiedFactBank
+    from app.services.memory.store import get_or_create_memory
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    await init_db()
+    uid = 7771
+
+    def _make_cb(data: str):
+        cb = MagicMock()
+        cb.data = data
+        cb.from_user = MagicMock(id=uid)
+        cb.message = MagicMock()
+        cb.message.edit_text = AsyncMock()
+        cb.message.answer = AsyncMock(return_value=MagicMock(delete=AsyncMock()))
+        cb.message.answer_document = AsyncMock()
+        cb.answer = AsyncMock()
+        return cb
+
+    def _make_msg(text: str):
+        msg = MagicMock()
+        msg.from_user = MagicMock(id=uid)
+        msg.text = text
+        msg.answer = AsyncMock(return_value=MagicMock(edit_text=AsyncMock(), delete=AsyncMock()))
+        return msg
+
+    await cb_set_lang(_make_cb("lang:fa"))
+
+    cb_start_scratch = _make_cb("cv_flow:scratch")
+    await cb_cv_flow(cb_start_scratch)
+    assert "اطلاعات هویتی" in cb_start_scratch.message.edit_text.call_args[0][0]
+
+    m1 = _make_msg("Arvin Zaheri, arvin@example.com, Tehran, +98 912 000 0000")
+    await handle_text_step(m1)
+    assert "تحصیلات" in m1.answer.call_args[0][0]
+
+    m2 = _make_msg("BSc Computer Engineering, University of Kurdistan, 2024, GPA 18.97/20, Thesis: RAG for Persian QA")
+    await handle_text_step(m2)
+    assert "مهارت‌ها" in m2.answer.call_args[0][0]
+
+    m3 = _make_msg("Python, PyTorch, FastAPI | English (IELTS 7.5)")
+    await handle_text_step(m3)
+    assert "پروژه‌ها" in m3.answer.call_args[0][0]
+
+    m4 = _make_msg("RAG QA System (Python, FastAPI) - improved retrieval by 18%")
+    await handle_text_step(m4)
+    assert "دستیار آموزشی" in m4.answer.call_args[0][0]
+
+    await cb_ta_branch(_make_cb("ta:no"))
+    await cb_volunteer_branch(_make_cb("vol:no"))
+
+    # Missing github link -> asks gpa_links; send github -> score card
+    m_links = _make_msg("github.com/arvin")
+    await handle_text_step(m_links)
+    assert m_links.answer.called
+
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, str(uid))
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        assert mem.current_step == "ready_to_render"
+        assert _user_has_cv(bank) is True
+        assert bank.identity.full_name == "Arvin Zaheri"
+        assert bank.education[0].university == "University of Kurdistan"
+        assert bank.education[0].gpa == "18.97"
+        assert "Python" in bank.skills
+        assert len(bank.projects) == 1
+
+    cb_pdf = _make_cb("render:cv")
+    await cb_render_cv(cb_pdf)
+    assert cb_pdf.message.answer_document.called
+    doc_file = cb_pdf.message.answer_document.call_args[0][0]
+    pdf_bytes = doc_file.data
+    assert pdf_bytes.startswith(b"%PDF")
+    out_pdf = tmp_path / "scratch_cv.pdf"
+    out_pdf.write_bytes(pdf_bytes)
+    text = "\n".join(p.extract_text() for p in PdfReader(str(out_pdf)).pages)
+    assert "Arvin Zaheri" in text
+    assert "University of Kurdistan" in text
+    assert "18.97/20" in text
+    assert "Python" in text
+    assert "RAG QA System" in text

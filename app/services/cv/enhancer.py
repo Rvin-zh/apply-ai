@@ -169,16 +169,78 @@ async def generate_structured_cv_layout(
         if x
     )
     if not (settings.openai_api_key or settings.gemini_api_key):
-        return FullAcademicCV(
-            name=bank.identity.full_name or "Applicant",
-            contact=contact,
-            sections=[
+        sections: list[CVSection] = []
+        if bank.education:
+            sections.append(
                 CVSection(
                     title="Education",
-                    entries=[CVEntry(heading=e.university, subheading=f"{e.degree} {e.major}".strip(), bullets=[f"GPA: {e.gpa}/{e.scale}"] if e.gpa else []) for e in bank.education],
+                    entries=[
+                        CVEntry(
+                            heading=e.university or "University",
+                            subheading=" | ".join(p for p in [f"{e.degree} {e.major}".strip(), e.end_date] if p),
+                            bullets=[
+                                b
+                                for b in [
+                                    f"GPA: {e.gpa}/{e.scale}" if e.gpa else "",
+                                    f"Thesis: {e.thesis_title}" if e.thesis_title else "",
+                                ]
+                                if b
+                            ],
+                        )
+                        for e in bank.education
+                    ],
                 )
-            ],
-        )
+            )
+        if bank.projects:
+            sections.append(
+                CVSection(
+                    title="Projects & Experience",
+                    entries=[
+                        CVEntry(
+                            heading=p.title,
+                            subheading=", ".join(p.stack) if p.stack else "",
+                            bullets=[b for b in [p.verified_outcome, p.url] if b],
+                        )
+                        for p in bank.projects
+                    ],
+                )
+            )
+        if bank.ta_experience.has_ta and bank.ta_experience.entries:
+            sections.append(
+                CVSection(
+                    title="Teaching Assistantship",
+                    entries=[
+                        CVEntry(
+                            heading=e.get("course", "Teaching Assistant"),
+                            subheading=" | ".join(p for p in [e.get("term", ""), e.get("professor", "")] if p),
+                            bullets=[e["duties"]] if e.get("duties") else [],
+                        )
+                        for e in bank.ta_experience.entries
+                    ],
+                )
+            )
+        if bank.volunteer_work.has_volunteer and bank.volunteer_work.entries:
+            sections.append(
+                CVSection(
+                    title="Volunteer & Leadership",
+                    entries=[
+                        CVEntry(
+                            heading=v.get("org", "Volunteer"),
+                            subheading=" | ".join(p for p in [v.get("role", ""), v.get("dates", "")] if p),
+                            bullets=[v["summary"]] if v.get("summary") else [],
+                        )
+                        for v in bank.volunteer_work.entries
+                    ],
+                )
+            )
+        if bank.skills or bank.languages:
+            skill_bullets = []
+            if bank.skills:
+                skill_bullets.append(f"Technical Skills: {', '.join(bank.skills)}")
+            if bank.languages:
+                skill_bullets.append(f"Languages: {', '.join(bank.languages)}")
+            sections.append(CVSection(title="Skills & Languages", entries=[CVEntry(heading="Core Competencies", bullets=skill_bullets)]))
+        return FullAcademicCV(name=bank.identity.full_name or "Applicant", contact=contact, sections=sections)
 
     model_name = settings.llm_reasoning_model if settings.openai_api_key else settings.llm_default_model
     cost_tracker.check_budget(user_id)
