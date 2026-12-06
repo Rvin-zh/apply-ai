@@ -170,9 +170,11 @@ async def evaluate_cv_comprehensive(
         changes_txt = f"\nApplied CV Upgrades:\n" + "\n".join(f"- {c}" for c in (changes_made or [])) if changes_made else ""
         prev_block = (
             f"\nPrevious Score Before User Optimization: {previous_score}/100.{changes_txt}\n"
-            "CRITICAL: Evaluate the UPGRADED Structured FactBank (rewritten projects, work/research, skills, and [OPTIMIZED ADDITIONS]) as the current CV. "
+            "CRITICAL: Evaluate the UPGRADED Structured FactBank (rewritten projects, work/research, thesis_summary, skills, and [OPTIMIZED ADDITIONS]) as the current CV. "
             "Do NOT penalize PDF-extraction line-order artifacts in Raw CV Text. "
-            "Because the CV's technical clarity, bullet strength, and target-program alignment were upgraded, reward genuine improvements in lexical_score and/or rubric_score (typically +2 to +6 points over the previous score when upgrades are substantive, up to 98/100)."
+            "Because the CV's technical clarity, bullet structure, and alignment with the target programme's courses/labs/requirements were upgraded, "
+            "reward genuine improvements in BOTH lexical_score and rubric_score (typically +3 to +7 points over the previous score when upgrades are substantive, up to 98/100). "
+            "In gaps, give only concrete, high-impact next actions (never complain about raw PDF text ordering)."
             if previous_score is not None
             else ""
         )

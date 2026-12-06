@@ -133,8 +133,8 @@ def actions_keyboard(lang: str, show_improve: bool = True, is_improved: bool = F
     rows = []
     if show_improve:
         rows.append([InlineKeyboardButton(text=t("btn_improve_cv", lang), callback_data="flow:improve_cv")])
-    pdf_label = t("btn_download_improved_pdf", lang) if is_improved else t("btn_generate_pdf", lang)
-    rows.append([InlineKeyboardButton(text=pdf_label, callback_data="render:cv")])
+    if not is_improved:
+        rows.append([InlineKeyboardButton(text=t("btn_generate_pdf", lang), callback_data="render:cv")])
     rows.append(
         [
             InlineKeyboardButton(text=t("btn_draft_sop", lang), callback_data="flow:sop"),
@@ -142,6 +142,27 @@ def actions_keyboard(lang: str, show_improve: bool = True, is_improved: bool = F
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _render_and_send_cv(mem: UserMemory, target_msg: Message) -> None:
+    """Render both PDF and DOCX for the user's CV and send them with clean applicant-based filenames."""
+    bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+    full_cv = await generate_structured_cv_layout(
+        bank,
+        user_id=mem.user_id,
+        target_uni=mem.target_university,
+        target_degrees=mem.target_degrees,
+    )
+    stem = _person_file_stem(full_cv.name or bank.identity.full_name, mem.user_id)
+    out_pdf: Path = settings.outputs_dir / f"CV_{stem}.pdf"
+    out_docx: Path = settings.outputs_dir / f"CV_{stem}.docx"
+    page_sz = "letter" if "letter" in (bank.cv_layout or "") else "a4"
+    tgt_pages = 2 if "2page" in (bank.cv_layout or "") else 1
+    cv_dict = full_cv.model_dump()
+    render_academic_cv_pdf(cv_dict, out_pdf, page_size_name=page_sz, target_pages=tgt_pages)
+    render_academic_cv_docx(cv_dict, out_docx)
+    await target_msg.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
+    await target_msg.answer_document(BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name))
 
 
 def build_cv_doc_dict(bank: VerifiedFactBank, mem: UserMemory) -> dict:
@@ -294,6 +315,8 @@ async def _send_score_card(
         await target_msg.edit_text(card[:4000], reply_markup=kb)
     else:
         await target_msg.answer(card[:4000], reply_markup=kb)
+    if is_improved:
+        await _render_and_send_cv(mem, target_msg)
 
 
 def _user_has_cv(bank: VerifiedFactBank) -> bool:
@@ -965,7 +988,16 @@ async def _get_uni_cv_requirements(db: AsyncSession, mem: UserMemory) -> list[st
     if not uk:
         return []
     hdr = uk.header_details if isinstance(uk.header_details, dict) else {}
-    return [*(hdr.get("cv_requirements") or []), *(hdr.get("admission_requirements") or []), *(uk.priorities or [])][:8]
+    reqs = [
+        *(hdr.get("cv_requirements") or []),
+        *(hdr.get("admission_requirements") or []),
+        *(uk.priorities or []),
+    ]
+    if uk.courses:
+        reqs.append("Target Courses: " + ", ".join(str(c) for c in uk.courses[:5]))
+    if uk.labs:
+        reqs.append("Target Labs/Topics: " + ", ".join(str(l) for l in uk.labs[:4]))
+    return reqs[:10]
 
 
 @dp.callback_query(F.data == "improve:done")
@@ -1602,28 +1634,11 @@ async def cb_render_cv(callback: CallbackQuery) -> None:
         async with async_session_factory() as db:
             mem = await get_or_create_memory(db, user_id)
             lang = mem.lang
-            bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
 
         await callback.answer(t("rendering_wait", lang), show_alert=False)
         wait_msg = await callback.message.answer(t("rendering_wait", lang))
-
-        full_cv = await generate_structured_cv_layout(
-            bank,
-            user_id=user_id,
-            target_uni=mem.target_university,
-            target_degrees=mem.target_degrees,
-        )
-        stem = _person_file_stem(full_cv.name or bank.identity.full_name, user_id)
-        out_pdf: Path = settings.outputs_dir / f"CV_{stem}.pdf"
-        out_docx: Path = settings.outputs_dir / f"CV_{stem}.docx"
-        page_sz = "letter" if "letter" in (bank.cv_layout or "") else "a4"
-        tgt_pages = 2 if "2page" in (bank.cv_layout or "") else 1
-        cv_dict = full_cv.model_dump()
-        render_academic_cv_pdf(cv_dict, out_pdf, page_size_name=page_sz, target_pages=tgt_pages)
-        render_academic_cv_docx(cv_dict, out_docx)
+        await _render_and_send_cv(mem, callback.message)
         await wait_msg.delete()
-        await callback.message.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
-        await callback.message.answer_document(BufferedInputFile(out_docx.read_bytes(), filename=out_docx.name))
     finally:
         _RENDERING_USERS.discard(user_id)
 

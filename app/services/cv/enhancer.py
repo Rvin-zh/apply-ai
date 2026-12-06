@@ -45,6 +45,8 @@ class OptimizedCVRewrite(BaseModel):
     city_country: str = ""
     rewritten_projects: list[ProjectEntry] = Field(default_factory=list)
     rewritten_work_or_research: list[WorkOrResearchEntry] = Field(default_factory=list)
+    rewritten_research: list[WorkOrResearchEntry] = Field(default_factory=list)
+    thesis_summary: str = ""
     refined_skills: list[str] = Field(default_factory=list)
     new_awards: list[str] = Field(default_factory=list)
     optimized_summary_notes: str = ""
@@ -112,10 +114,10 @@ async def apply_cv_improvements(
             "You are an expert academic CV editor. Given the applicant's full CV profile (education, projects, work/research, skills), "
             "the target university/degree, and the user's new Persian or English input:\n"
             "1. Extract and translate any new verified facts (projects, metrics, TA/research details, awards, GPA, thesis details) into crisp academic English.\n"
-            "2. Significantly upgrade existing project and work/research bullets using strong engineering verbs, clear architectural/methodological depth, "
-            "and direct alignment with the target degree—removing redundant or low-signal filler.\n"
+            "2. Significantly upgrade existing project, research, and work bullets using 'Action + Method/Stack + Scope/Outcome' structure, "
+            "explicitly aligning technical phrasing with the target programme's courses, labs, and CV requirements where truthful.\n"
             "3. NEVER invent metrics, dates, or publications, AND NEVER write negative meta-disclaimers (like 'no metrics reported' or 'results unclear') inside CV bullets.\n"
-            "4. Put all upgraded project descriptions in rewritten_projects, upgraded work/research in rewritten_work_or_research, and aligned keywords in refined_skills.\n"
+            "4. Put all upgraded project descriptions in rewritten_projects, upgraded work in rewritten_work_or_research, upgraded research/RA in rewritten_research, thesis highlights in thesis_summary, and aligned keywords in refined_skills.\n"
             f"5. In changes_made: list 3-5 concise bullets in {changes_lang} summarizing exactly what you improved."
         ),
     )
@@ -147,6 +149,10 @@ async def apply_cv_improvements(
         bank.projects = patch.rewritten_projects[:8]
     if patch.rewritten_work_or_research:
         bank.work_experience = patch.rewritten_work_or_research[:8]
+    if patch.rewritten_research:
+        bank.research_experience = patch.rewritten_research[:8]
+    if patch.thesis_summary and bank.education:
+        bank.education[0].thesis_summary = patch.thesis_summary
     if patch.refined_skills:
         bank.skills = list(dict.fromkeys([*bank.skills, *patch.refined_skills]))[:30]
     if patch.new_awards:
