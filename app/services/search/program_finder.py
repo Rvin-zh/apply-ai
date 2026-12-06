@@ -117,7 +117,7 @@ async def discover_relevant_programmes(
                 f"Given a target university, country, the student's study preference, and raw web search results, return up to {max_programs} MOST RELEVANT real {degree_level} degree programmes offered by that university.\n"
                 "STRICT RULES:\n"
                 "- EXCLUDE generic navigation/hub titles like 'Master's Degree Programs', 'Degree Programs', 'Admissions', 'Overview', or 'Tuition'.\n"
-                f"- Return 8 to {max_programs} (aim for {max_programs} when available) DISTINCT, NON-DUPLICATE real degree programmes in concise '{degree_level} <Name>' format (e.g., '{degree_level} Informatics', '{degree_level} Data Engineering and Analytics'). Include closely-related adjacent degrees at {clean_uni} so the student has up to {max_programs} real options.\n"
+                f"- Return 8 to {max_programs} (aim for {max_programs} when available) DISTINCT, NON-DUPLICATE real degree programmes in '{degree_level} <Exact Official Name>' format, preserving any official track/specialization code in parentheses if present in search results (e.g., '{degree_level} Computer Science and Engineering (T2A)', '{degree_level} Informatics'). Include closely-related adjacent degrees at {clean_uni} so the student has up to {max_programs} real options.\n"
                 "- Order strictly from MOST relevant to LEAST relevant to the student's preference."
             ),
         )
@@ -130,7 +130,7 @@ async def discover_relevant_programmes(
         res = await agent.run(prompt)
         u = res.usage
         cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
-        names = [p.name.strip()[:64] for p in res.output.programmes if p.name.strip()]
+        names = [p.name.strip()[:80] for p in res.output.programmes if p.name.strip()]
         if names:
             return names[:max_programs]
     except Exception:

@@ -1095,9 +1095,20 @@ def sop_step_keyboard(lang: str, step_tag: str) -> InlineKeyboardMarkup:
     )
 
 
+_INVALID_NAMES = {"academic cv", "curriculum vitae", "cv", "resume", "résumé"}
+
+
+def _safe_applicant_name(full_name: str) -> str:
+    cleaned = (full_name or "").strip()
+    if cleaned.lower() in _INVALID_NAMES:
+        return ""
+    return cleaned
+
+
 def _person_file_stem(full_name: str, fallback: str) -> str:
     """Build a clean, professional filename stem like 'Arvin_Zaheri' from the applicant's name."""
-    words = re.findall(r"[A-Za-z0-9]+", (full_name or "").strip())
+    cleaned = _safe_applicant_name(full_name)
+    words = re.findall(r"[A-Za-z0-9]+", cleaned)
     if words:
         return "_".join(w.capitalize() if w.isalpha() and w.islower() else w for w in words[:4])[:60]
     return slugify(fallback) or "Applicant"
@@ -1160,14 +1171,16 @@ async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, use
             hdr = uk.header_details if isinstance(uk.header_details, dict) else {}
             ctx += f"\nTARGET_UNIVERSITY_CONTEXT:\n{json.dumps({'courses': (uk.courses or [])[:10], 'labs': (uk.labs or [])[:8], 'professors': (uk.professors or [])[:8], 'priorities': (uk.priorities or [])[:8], 'cv_requirements': hdr.get('cv_requirements', []), 'sop_requirements': hdr.get('sop_requirements', []), 'admission_requirements': hdr.get('admission_requirements', [])}, ensure_ascii=False)}"
     target_prog = ", ".join(mem.target_degrees or []) or "Graduate Program"
+    ctx += f"\nTARGET_PROGRAMME: {target_prog}"
+    applicant_name = _safe_applicant_name(bank.identity.full_name) or "Applicant"
     meta = {
-        "name": bank.identity.full_name or "Applicant",
+        "name": applicant_name,
         "contact": " | ".join(x for x in [bank.identity.city_country, bank.identity.email, bank.identity.github] if x),
         "title": f"Statement of Purpose - {target_prog}",
         "recipient": f"Admissions Committee, {mem.target_university or 'Target University'}",
         "salutation": "Dear Admissions Committee,",
         "signoff": "Sincerely,",
-        "signature": bank.identity.full_name or "Applicant",
+        "signature": applicant_name,
     }
     try:
         doc_dict, plain, stats = await generate_sop_document(ctx, meta, user_id=user_id)

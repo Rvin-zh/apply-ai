@@ -59,8 +59,32 @@ def parse_cv_deterministic(file_bytes: bytes, filename: str) -> tuple[VerifiedFa
         u = m.group(0)
         return u if u.startswith("http") else f"https://{u}"
 
+    _HEADER_NOISE = {
+        "academic cv",
+        "curriculum vitae",
+        "cv",
+        "resume",
+        "résumé",
+        "personal information",
+        "profile",
+        "contact",
+        "رزومه",
+    }
+    picked_name = ""
+    for ln in raw_lines[:6]:
+        cand = _clean_line(ln)
+        low = cand.lower().strip(":- ")
+        if not cand or low in _HEADER_NOISE:
+            continue
+        if "@" in cand or "http" in low or "github.com" in low or "linkedin.com" in low:
+            continue
+        if re.fullmatch(r"[\d\s+\-()]+", cand):
+            continue
+        picked_name = cand[:80]
+        break
+
     identity = IdentityInfo(
-        full_name=_clean_line(raw_lines[0])[:80] if raw_lines else "",
+        full_name=picked_name,
         email=email_m.group(0) if email_m else "",
         phone=phone_m.group(0).strip() if phone_m else "",
         github=_norm_url(gh_m),

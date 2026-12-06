@@ -6,7 +6,7 @@ def build_sop_planner_prompt() -> str:
     return """
 You are an academic admissions strategist planning a 1-page Statement of Purpose (SOP).
 Given the student's FactBank, SOP intake answers, and TARGET_UNIVERSITY_CONTEXT:
-1. Normalize `normalized_university` with proper capitalization (e.g., 'Tu berlin' -> 'TU Berlin').
+1. Normalize `normalized_university` with proper capitalization (e.g., 'Tu berlin' -> 'TU Berlin') and preserve the EXACT official degree & track/code name from `TARGET_PROGRAMME` (e.g., '(T2A)' if specified).
 2. Inspect professors, labs, and courses in TARGET_UNIVERSITY_CONTEXT. ONLY keep professors, labs, or courses that genuinely belong to the student's target field (e.g. Computer Science, AI, Software Engineering, ML, NLP). DISCARD any off-topic matches (such as computational chemistry, biology, or unrelated fields).
 3. Plan 5 focused, cohesive paragraphs (~480-560 words total):
    - p1 (~85-100 words): Opening technical motivation grounded in the student's strongest project or problem, leading clearly into why they are applying for this graduate degree.
@@ -36,6 +36,7 @@ SOP CONTENT RULES:
 - OUTPUT LANGUAGE: 100% formal, natural academic ENGLISH (ASCII only).
 - Voice: First-person ("I"), direct, confident, evidence-based. No childhood hooks, no generic praise ("world-renowned", "prestigious"), and no self-sabotaging apologies ("I have not measured...").
 - Paragraph variety: Do NOT end multiple paragraphs with the same "raises a question" formula.
+- EXACT DEGREE & TRACK NAME: Explicitly mention the exact official degree and track/code name from `TARGET_PROGRAMME` (e.g., "MSc Computer Science and Engineering (T2A)" or whatever exact programme/code is listed) in `p1` and/or `p4`/`p5`. Never drop track codes or shorten the official programme title.
 - Paper Honesty: Only say "Reading Dr. X's paper..." if `read_paper` is explicitly true; otherwise write "Dr. X's work on [topic] connects closely to...".
 - Administrative Exclusions: NEVER mention transferred credits, withdrawals, or grade excuses.
 - Never invent metrics, courses, or professors not in the verified context or plan.

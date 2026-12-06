@@ -304,3 +304,15 @@ async def test_research_university_profile_fetches_requirements(tmp_path: Path, 
         assert uk.header_details["admission_requirements"]
         assert "36 ECTS" in uk.header_details["admission_requirements"][0]
         assert any("tabular CV" in p or "Motivation letter" in p for p in uk.priorities)
+
+
+def test_cv_parser_skips_academic_cv_header() -> None:
+    from app.bot.bot import _person_file_stem, _safe_applicant_name
+    from app.services.cv.parser import parse_cv_deterministic
+
+    raw = b"Academic CV\nCurriculum Vitae\nArvin Zaheri\narvin@example.com\nUniversity of Kurdistan\n"
+    bank, _ = parse_cv_deterministic(raw, "cv.txt")
+    assert bank.identity.full_name == "Arvin Zaheri"
+    assert _safe_applicant_name("Academic CV") == ""
+    assert _person_file_stem("Academic CV", "12345") == "12345"
+    assert _person_file_stem("Arvin Zaheri", "12345") == "Arvin_Zaheri"
