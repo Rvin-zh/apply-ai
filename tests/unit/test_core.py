@@ -242,3 +242,65 @@ def test_logo_filename_filter() -> None:
     assert _is_logo_filename("University of Kurdistan.jpg") is False
     assert _is_logo_filename("File:Commons-logo.svg") is False
     assert _is_logo_filename("File:Campus_header_banner.jpg") is False
+
+
+@pytest.mark.asyncio
+async def test_research_university_profile_fetches_requirements(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.core.config import settings
+    from app.db.session import async_session_factory, init_db
+    from app.services.search.router import SearchHit
+    from app.services.search.university_research import research_university_profile
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    await init_db()
+
+    class _FakeRouter:
+        async def search(self, query: str, max_results: int = 6):
+            if "statement of purpose" in query:
+                return [
+                    SearchHit(
+                        title="CV and Motivation Letter Guidelines",
+                        url="https://tu-berlin.de/cv",
+                        snippet="Submit a tabular CV (max 2 pages) listing coursework and ECTS.",
+                        source="fake",
+                    ),
+                    SearchHit(
+                        title="Statement of Purpose Requirements",
+                        url="https://tu-berlin.de/sop",
+                        snippet="Motivation letter must explain thesis work and fit to TU Berlin labs.",
+                        source="fake",
+                    ),
+                ]
+            if "admission requirements" in query:
+                return [
+                    SearchHit(
+                        title="MSc Computer Science Admission",
+                        url="https://tu-berlin.de/adm",
+                        snippet="Requires 36 ECTS in Theoretical CS and TOEFL >= 95.",
+                        source="fake",
+                    )
+                ]
+            return [SearchHit(title="Machine Learning Track", url="https://tu-berlin.de/ml", snippet="ML courses", source="fake")]
+
+    class _FakeOpenAlex:
+        async def search_authors_and_works(self, university: str, topic: str, max_results: int = 6):
+            return {"professors": [{"name": "Prof. Klaus-Robert Müller", "topic": "Machine Learning"}], "works": []}
+
+    async with async_session_factory() as db:
+        uk = await research_university_profile(
+            db,
+            "Germany",
+            "TU Berlin",
+            ["MSc Computer Science"],
+            router=_FakeRouter(),
+            openalex=_FakeOpenAlex(),
+        )
+        assert uk.header_details["cv_requirements"]
+        assert "tabular CV" in uk.header_details["cv_requirements"][0]
+        assert uk.header_details["sop_requirements"]
+        assert "Motivation letter" in " ".join(uk.header_details["sop_requirements"])
+        assert uk.header_details["admission_requirements"]
+        assert "36 ECTS" in uk.header_details["admission_requirements"][0]
+        assert any("tabular CV" in p or "Motivation letter" in p for p in uk.priorities)

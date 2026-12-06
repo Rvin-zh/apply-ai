@@ -96,6 +96,7 @@ async def apply_cv_improvements(
     target_uni: str = "",
     target_degrees: list[str] | None = None,
     lang: str = "en",
+    uni_requirements: list[str] | None = None,
 ) -> tuple[VerifiedFactBank, list[str]]:
     """
     Integrate user answers AND rewrite/tighten CV bullets to directly address
@@ -119,8 +120,9 @@ async def apply_cv_improvements(
         ),
     )
     clean_raw = bank.raw_cv_text.split("\n[Q]:")[0].split("\n\n[OPTIMIZED ADDITIONS]:")[0][:3500]
+    req_block = f"\nProgramme CV & Admission Requirements: {uni_requirements}" if uni_requirements else ""
     prompt = (
-        f"Target: {target_uni} | {target_degrees or []}\n"
+        f"Target: {target_uni} | {target_degrees or []}{req_block}\n"
         f"Education: {[e.model_dump() for e in bank.education]}\n"
         f"Existing Skills: {bank.skills}\n"
         f"Existing Projects: {[p.model_dump() for p in bank.projects]}\n"
@@ -271,8 +273,9 @@ async def generate_structured_cv_layout(
         ),
     )
     raw_block = f"\n\nFull Raw CV Text:\n{bank.raw_cv_text}" if bank.raw_cv_text else ""
+    req_block = f"\nProgramme CV & Admission Requirements: {uni_requirements}" if uni_requirements else ""
     prompt = (
-        f"Target: {target_uni} | {target_degrees or []}\n"
+        f"Target: {target_uni} | {target_degrees or []}{req_block}\n"
         f"Structured FactBank:\n{bank.model_dump_json(exclude={'raw_cv_text'})}{raw_block}"
     )
     res = await agent.run(prompt)

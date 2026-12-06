@@ -730,6 +730,13 @@ async def cb_pick_program(callback: CallbackQuery) -> None:
         lines.append(f"• <b>{len(uni.labs)}</b> " + ("آزمایشگاه و مقاله" if lang == "fa" else "labs & papers"))
     if uni.professors:
         lines.append(f"• <b>{len(uni.professors)}</b> " + ("استاد و پژوهشگر" if lang == "fa" else "professors"))
+    hdr = uni.header_details if isinstance(uni.header_details, dict) else {}
+    req_items = [*(hdr.get("cv_requirements") or [])[:2], *(hdr.get("sop_requirements") or [])[:2], *(hdr.get("admission_requirements") or [])[:2]]
+    if req_items:
+        req_lbl = "📋 <b>شرایط و نیازمندی‌های برنامه (CV / SOP / پذیرش):</b>" if lang == "fa" else "📋 <b>Programme Requirements (CV / SOP / Admission):</b>"
+        lines.append(req_lbl)
+        for item in req_items[:4]:
+            lines.append(f"  • {html.escape(str(item)[:140])}")
 
     await callback.message.edit_text(
         "\n".join(lines) + "\n\n" + t("ask_has_cv", lang),
@@ -950,6 +957,17 @@ async def cb_improve_ai_fill(callback: CallbackQuery) -> None:
         await _ask_next_improve_question(db, mem, callback.message, edit=True)
 
 
+async def _get_uni_cv_requirements(db: AsyncSession, mem: UserMemory) -> list[str]:
+    if not mem.target_university:
+        return []
+    key = make_cache_key(mem.target_country or "EU", mem.target_university, mem.target_degrees or [])
+    uk = (await db.execute(select(UniversityKnowledge).where(UniversityKnowledge.cache_key == key))).scalar_one_or_none()
+    if not uk:
+        return []
+    hdr = uk.header_details if isinstance(uk.header_details, dict) else {}
+    return [*(hdr.get("cv_requirements") or []), *(hdr.get("admission_requirements") or []), *(uk.priorities or [])][:8]
+
+
 @dp.callback_query(F.data == "improve:done")
 async def cb_improve_done(callback: CallbackQuery) -> None:
     await callback.answer("⏳ Please wait...", show_alert=False)
@@ -963,8 +981,15 @@ async def cb_improve_done(callback: CallbackQuery) -> None:
         changes_made: list[str] = []
         if all_notes:
             try:
+                uni_reqs = await _get_uni_cv_requirements(db, mem)
                 bank, changes_made = await apply_cv_improvements(
-                    bank, all_notes, user_id, target_uni=mem.target_university, target_degrees=mem.target_degrees, lang=lang
+                    bank,
+                    all_notes,
+                    user_id,
+                    target_uni=mem.target_university,
+                    target_degrees=mem.target_degrees,
+                    lang=lang,
+                    uni_requirements=uni_reqs,
                 )
                 mem.fact_bank = bank.model_dump()
             except Exception as exc:
@@ -996,6 +1021,11 @@ async def _build_sop_uni_context(db: AsyncSession, mem: UserMemory, lang: str) -
         l_lbl = "🔬 <b>آزمایشگاه‌ها و اولویت‌ها:</b>" if lang == "fa" else "🔬 <b>Labs &amp; Priorities:</b>"
         items = (uk.labs or [])[:3] + (uk.priorities or [])[:3]
         lines.append(f"{l_lbl} " + ", ".join(html.escape(x) for x in dict.fromkeys(items)))
+    hdr = uk.header_details if isinstance(uk.header_details, dict) else {}
+    sop_reqs = hdr.get("sop_requirements") or []
+    if sop_reqs:
+        r_lbl = "📋 <b>نیازمندی‌های SOP این برنامه:</b>" if lang == "fa" else "📋 <b>Programme SOP Requirements:</b>"
+        lines.append(f"{r_lbl}\n  • " + "\n  • ".join(html.escape(str(r)[:140]) for r in sop_reqs[:3]))
     if uk.professors:
         p_lbl = "👨‍🏫 <b>اساتید:</b>" if lang == "fa" else "👨‍🏫 <b>Professors:</b>"
         prof_strs = []
@@ -1075,7 +1105,8 @@ async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, use
         cache_key = make_cache_key(mem.target_country or "", mem.target_university, mem.target_degrees or [])
         uk = (await db.execute(select(UniversityKnowledge).where(UniversityKnowledge.cache_key == cache_key))).scalar_one_or_none()
         if uk:
-            ctx += f"\nTARGET_UNIVERSITY_CONTEXT:\n{json.dumps({'courses': (uk.courses or [])[:10], 'labs': (uk.labs or [])[:8], 'professors': (uk.professors or [])[:8], 'priorities': (uk.priorities or [])[:8]}, ensure_ascii=False)}"
+            hdr = uk.header_details if isinstance(uk.header_details, dict) else {}
+            ctx += f"\nTARGET_UNIVERSITY_CONTEXT:\n{json.dumps({'courses': (uk.courses or [])[:10], 'labs': (uk.labs or [])[:8], 'professors': (uk.professors or [])[:8], 'priorities': (uk.priorities or [])[:8], 'cv_requirements': hdr.get('cv_requirements', []), 'sop_requirements': hdr.get('sop_requirements', []), 'admission_requirements': hdr.get('admission_requirements', [])}, ensure_ascii=False)}"
     target_prog = ", ".join(mem.target_degrees or []) or "Graduate Program"
     meta = {
         "name": bank.identity.full_name or "Applicant",
@@ -1805,7 +1836,8 @@ async def handle_text_step(message: Message) -> None:
 
             if step == "awaiting_cv_extra":
                 wait = await message.answer("⏳ در حال بهینه‌سازی رزومه و محاسبه امتیاز جدید، لطفاً صبر کنید..." if lang == "fa" else "⏳ Optimizing CV & recalculating score, please wait...")
-                all_notes = "\n".join(line for line in bank.raw_cv_text.splitlines() if line.startswith("[Q]:") or line.startswith("[A]:"))
+                all_notes = "\n".join(line for line in bank.raw_cv_text.splitlines() if line.startswith("[Q]:") or line.startswith("[A"))
+                uni_reqs = await _get_uni_cv_requirements(db, mem)
                 bank, changes_made = await apply_cv_improvements(
                     bank,
                     all_notes or val.cleaned_value,
@@ -1813,6 +1845,7 @@ async def handle_text_step(message: Message) -> None:
                     target_uni=mem.target_university,
                     target_degrees=mem.target_degrees,
                     lang=lang,
+                    uni_requirements=uni_reqs,
                 )
                 mem.fact_bank = bank.model_dump()
                 await db.commit()

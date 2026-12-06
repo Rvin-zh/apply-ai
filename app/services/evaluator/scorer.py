@@ -127,13 +127,17 @@ async def evaluate_cv_comprehensive(
     try:
         cost_tracker.check_budget(user_id)
         target_lang = "Persian (Farsi)" if lang == "fa" else "English"
+        hdr = uni.header_details if uni and isinstance(uni.header_details, dict) else {}
         uni_ctx = (
             f"Target University: {uni.university_name} ({uni.country})\n"
             f"Target Programme(s): {uni.degrees}\n"
             f"Courses/Tracks Found: {uni.courses[:6]}\n"
             f"Labs/Research Topics: {uni.labs[:5]}\n"
             f"Professors: {uni.professors[:4]}\n"
-            f"University Priorities & Admissions Metrics: {uni.priorities}"
+            f"University Priorities & Admissions Metrics: {uni.priorities}\n"
+            f"CV Requirements: {hdr.get('cv_requirements', [])}\n"
+            f"SOP / Motivation Letter Requirements: {hdr.get('sop_requirements', [])}\n"
+            f"Admission Requirements (GPA/Credits/Language): {hdr.get('admission_requirements', [])}"
             if uni
             else "Target: Graduate STEM program (evaluate on standard EU/North American MSc admissions metrics: GPA, research/thesis, relevant coursework, technical projects, TA/publications)."
         )
