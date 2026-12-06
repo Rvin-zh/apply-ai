@@ -207,4 +207,26 @@ async def generate_structured_cv_layout(
     res = await agent.run(prompt)
     u = res.usage
     cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)
-    return res.output
+    cv_draft = res.output
+
+    # Chain 2: Humanizer/Sepia & bullet-crispness polish pass
+    try:
+        cost_tracker.check_budget(user_id)
+        polisher = Agent(
+            settings.llm_default_model,
+            output_type=FullAcademicCV,
+            system_prompt=(
+                "You are a senior academic CV editor polishing a structured CV.\n"
+                "- Remove any AI buzzwords (delve, leverage, seamless, pivotal, robust, showcase, foster, meticulous, landscape, enhance) and replace with plain, concrete engineering verbs.\n"
+                "- Ensure every experience/project bullet has a crisp 'Topic — detail' or 'Action — outcome' structure with zero em-dashes inside prose.\n"
+                "- Keep ALL verified dates, GPAs, courses, GitHub links, and technical details intact. NEVER drop entries or invent facts."
+            ),
+        )
+        p_res = await polisher.run(f"Polish this academic CV for clarity, de-AI tone, and target alignment ({target_uni} | {target_degrees or []}):\n{cv_draft.model_dump_json()}")
+        pu = p_res.usage
+        cost_tracker.record_usage(user_id, settings.llm_default_model, pu.input_tokens or 0, pu.output_tokens or 0)
+        if p_res.output and p_res.output.sections:
+            return p_res.output
+    except Exception:
+        pass
+    return cv_draft

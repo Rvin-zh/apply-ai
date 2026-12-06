@@ -2,29 +2,32 @@ import re
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
+from pydantic_ai.usage import UsageLimits
 
 from app.core.config import settings
 from app.core.cost_control import cost_tracker
 from app.core.logging import logger
-from app.prompts.recommendation_prompts import build_recommendation_system_prompt
+from app.prompts.recommendation_prompts import build_recommendation_planner_prompt, build_recommendation_system_prompt
 from app.services.drafting.agents import SectionedDraft, materialize_through_doc_editor
+from app.services.drafting.doc_engine import InProcessDocEditor, attach_doc_editor_tools
 
 
-class RecommendationOutput(BaseModel):
+class RecommendationPlan(BaseModel):
     professor_name_en: str = Field(description="English transliterated professor name, e.g. 'Dr. Amanj Khoramian'.")
-    professor_title_en: str = Field(description="English academic title & department, e.g. 'Assistant Professor, Department of Computer Engineering'.")
-    sections: dict[str, list[tuple[str, str]]] = Field(
-        description="Mapping of section_id (salutation, p1, p2, p3, p4, closing) -> list of (initial_sentence, revised_humanized_sentence) pairs in English."
-    )
+    professor_title_en: str = Field(description="English academic title & department, e.g. 'Associate Professor, Faculty of Engineering'.")
+    paragraph_outline: dict[str, str] = Field(description="Plan for p1, p2, p3, p4.")
 
 
-def create_recommender_agent(model: str | None = None) -> Agent[None, RecommendationOutput]:
-    """Create the dedicated PydanticAI Professor Recommendation Letter agent."""
-    return Agent(
+def create_recommender_agent(model: str | None = None) -> Agent[InProcessDocEditor, str]:
+    """Create the tool-enabled PydanticAI Professor Recommendation Letter agent."""
+    agent: Agent[InProcessDocEditor, str] = Agent(
         model or settings.llm_default_model,
-        output_type=RecommendationOutput,
+        deps_type=InProcessDocEditor,
+        output_type=str,
         system_prompt=build_recommendation_system_prompt(),
     )
+    attach_doc_editor_tools(agent)
+    return agent
 
 
 async def generate_recommendation_document(
@@ -33,43 +36,73 @@ async def generate_recommendation_document(
     user_id: str = "default",
     draft_override: SectionedDraft | None = None,
 ) -> tuple[dict, str, dict]:
-    """Generate and humanize a faculty Recommendation Letter in English through InProcessDocEditor."""
+    """2-chain Recommendation generation: Planner (Chain 1) -> Tool-driven DocEditor + Humanizer/Sepia loop (Chain 2)."""
     final_meta = dict(metadata)
     if draft_override is not None:
-        draft = draft_override
-    else:
-        cost_tracker.check_budget(user_id)
-        model_name = settings.llm_default_model
-        agent = create_recommender_agent(model_name)
-        result = await agent.run(
-            f"Draft a clear, natural, human-sounding 260-310 word English faculty recommendation letter (sections: salutation, p1, p2, p3, p4, closing) using only these verified facts. Do NOT mention overall university GPA, do NOT repeat the course/grade in multiple paragraphs, do NOT write meta-disclaimers, do NOT mention any destination university or target programme, and never use 'without reservation':\n{prompt_context}"
-        )
-        usage = result.usage
-        cost_tracker.record_usage(user_id, model_name, usage.input_tokens or 0, usage.output_tokens or 0)
-        out = result.output
-        if out.professor_name_en:
-            final_meta["name"] = out.professor_name_en
-        if out.professor_title_en:
-            cleaned_title = re.sub(r"\s*\((?:academic\s+rank\s+)?not\s+provided\)", "", out.professor_title_en, flags=re.IGNORECASE).strip(" ,-")
+        editor, stats = materialize_through_doc_editor(draft_override, final_meta)
+        logger.info("recommendation_generated user=%s words=%d clean=%s", user_id, stats["total_words"], stats["is_clean"])
+        return editor.to_dict(), editor.render_plain_text(), stats
+
+    cost_tracker.check_budget(user_id)
+    model_name = settings.llm_default_model
+
+    # Chain 1: Professor Normalization & Paragraph Planner
+    plan_text = ""
+    try:
+        planner = Agent(model_name, output_type=RecommendationPlan, system_prompt=build_recommendation_planner_prompt())
+        plan_res = await planner.run(f"Plan a 260-310 word Recommendation Letter from these facts:\n{prompt_context}")
+        pu = plan_res.usage
+        cost_tracker.record_usage(user_id, model_name, pu.input_tokens or 0, pu.output_tokens or 0)
+        plan = plan_res.output
+        if plan.professor_name_en:
+            final_meta["name"] = plan.professor_name_en
+        if plan.professor_title_en:
+            cleaned_title = re.sub(r"\s*\((?:academic\s+rank\s+)?not\s+provided\)", "", plan.professor_title_en, flags=re.IGNORECASE).strip(" ,-")
             if cleaned_title and "not provided" not in cleaned_title.lower() and "unknown" not in cleaned_title.lower():
                 final_meta["contact"] = cleaned_title
-        draft = SectionedDraft(sections=out.sections)
+        plan_text = f"\nREC_PLAN:\nProfessor: {final_meta.get('name')} ({final_meta.get('contact')})\nOutline: {plan.paragraph_outline}"
+    except Exception:
+        pass
 
-    editor, stats = materialize_through_doc_editor(draft, final_meta)
-    if draft_override is None and stats["total_words"] < 245:
+    # Chain 2: Tool-Driven Drafting & Humanizer/Sepia Revision
+    editor = InProcessDocEditor()
+    for k, v in final_meta.items():
+        editor.set_meta(k, v)
+
+    agent = create_recommender_agent(model_name)
+    res = await agent.run(
+        f"Draft and polish a 260-310 word Recommendation Letter using the doc_editor tools (`add_paragraph`, `get_stats`, `edit_sentence`).\n"
+        f"{prompt_context}{plan_text}",
+        deps=editor,
+        usage_limits=UsageLimits(request_limit=80),
+    )
+    u = res.usage
+    cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)
+
+    # Polish pass if flags, flat_runs, or short length remain
+    st = editor.stats()
+    if not st.is_clean or st.total_words < 245:
         try:
             cost_tracker.check_budget(user_id)
-            exp_res = await agent.run(
-                f"The previous draft was only {stats['total_words']} words, which is too short. "
-                f"Expand p2 and p3 naturally to reach 265-305 words total in simple, human prose without repeating facts, without mentioning overall GPA, and without meta-disclaimers:\n{prompt_context}"
+            polish_res = await agent.run(
+                f"Call `get_document()` and `get_stats()`. Current stats: words={st.total_words}, flat_runs={st.flat_runs}, flags={st.flags}, is_clean={st.is_clean}. "
+                f"Use `edit_sentence` (and `add_sentence` on p2/p3 if under 250 words) until `get_stats()` reports `is_clean=True` and 255-310 words.",
+                deps=editor,
+                usage_limits=UsageLimits(request_limit=50),
             )
-            u2 = exp_res.usage
+            u2 = polish_res.usage
             cost_tracker.record_usage(user_id, model_name, u2.input_tokens or 0, u2.output_tokens or 0)
-            exp_draft = SectionedDraft(sections=exp_res.output.sections)
-            exp_editor, exp_stats = materialize_through_doc_editor(exp_draft, final_meta)
-            if exp_stats["total_words"] > stats["total_words"]:
-                editor, stats = exp_editor, exp_stats
+            st = editor.stats()
         except Exception:
             pass
+
+    stats = {
+        "total_words": st.total_words,
+        "add_count": st.add_count,
+        "edit_count": st.edit_count,
+        "flat_runs": st.flat_runs,
+        "flags": st.flags,
+        "is_clean": st.is_clean,
+    }
     logger.info("recommendation_generated user=%s words=%d clean=%s", user_id, stats["total_words"], stats["is_clean"])
     return editor.to_dict(), editor.render_plain_text(), stats
