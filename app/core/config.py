@@ -47,6 +47,8 @@ class Settings(BaseSettings):
     payment_admin_api_secret: str = ""
     admin_telegram_username: str = "@applify_support"
     admin_telegram_chat_id: str = ""
+    required_channel: str = "@applify_news"
+    required_channel_url: str = "https://t.me/applify_news"
     free_user_ids: str = "5445439135,8281142691"
     payment_default_amount_toman: int = 3_000_000
 

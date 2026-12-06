@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
@@ -57,6 +57,85 @@ from app.services.sop.service import draft_sop_step_ai_answer, generate_sop_docu
 
 dp = Dispatcher()
 _RENDERING_USERS: set[str] = set()
+
+
+def channel_join_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:
+    if lang == "en":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📢 Join @applify_news", url=settings.required_channel_url)],
+                [InlineKeyboardButton(text="✅ I Joined (Verify)", callback_data="channel:verify")],
+            ]
+        )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📢 عضویت در کانال @applify_news", url=settings.required_channel_url)],
+            [InlineKeyboardButton(text="✅ عضو شدم (بررسی مجدد)", callback_data="channel:verify")],
+        ]
+    )
+
+
+def _channel_gate_text(lang: str = "fa") -> str:
+    if lang == "en":
+        return (
+            f"🔒 <b>Channel Membership Required</b>\n"
+            f"To start and use ApplyAI, please join our official channel {settings.required_channel} first, "
+            f"then tap <b>I Joined (Verify)</b>."
+        )
+    return (
+        f"🔒 <b>عضویت الزامی در کانال اطلاع‌رسانی</b>\n"
+        f"برای شروع و استفاده از ربات ApplyAI، ابتدا در کانال {settings.required_channel} عضو شوید و سپس دکمه <b>«✅ عضو شدم»</b> را بزنید."
+    )
+
+
+async def _is_channel_member(bot: Bot | None, user_id: int) -> bool:
+    if bot is None or not settings.required_channel:
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=settings.required_channel, user_id=user_id)
+        status = getattr(member, "status", "")
+        if hasattr(status, "value"):
+            status = status.value
+        if status in {"creator", "administrator", "member"}:
+            return True
+        if status == "restricted":
+            return bool(getattr(member, "is_member", False))
+        return False
+    except Exception as exc:
+        logger.warning("Channel membership check skipped due to API error: %s", exc)
+        return True
+
+
+class ChannelMembershipMiddleware(BaseMiddleware):
+    """Require @applify_news channel membership before handling messages or callbacks."""
+
+    async def __call__(self, handler, event, data):
+        if isinstance(event, CallbackQuery):
+            cdata = event.data or ""
+            if cdata == "channel:verify" or cdata.startswith("pay_admin:"):
+                return await handler(event, data)
+        user = getattr(event, "from_user", None)
+        bot: Bot | None = data.get("bot")
+        if user is None or bot is None:
+            return await handler(event, data)
+        if await _is_channel_member(bot, user.id):
+            return await handler(event, data)
+        async with async_session_factory() as db:
+            mem = await get_or_create_memory(db, str(user.id))
+            lang = mem.lang or "fa"
+        msg_txt = _channel_gate_text(lang)
+        kb = channel_join_keyboard(lang)
+        if isinstance(event, CallbackQuery):
+            await event.answer("⚠️ ابتدا در کانال @applify_news عضو شوید." if lang == "fa" else "⚠️ Please join @applify_news first.", show_alert=True)
+            if event.message:
+                await event.message.answer(msg_txt, reply_markup=kb)
+        elif isinstance(event, Message):
+            await event.answer(msg_txt, reply_markup=kb)
+        return None
+
+
+dp.message.outer_middleware(ChannelMembershipMiddleware())
+dp.callback_query.outer_middleware(ChannelMembershipMiddleware())
 
 
 def language_keyboard() -> InlineKeyboardMarkup:
@@ -465,6 +544,7 @@ def main_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
                     InlineKeyboardButton(text="💳 کیف پول و خرید پکیج", callback_data="flow:wallet"),
                     InlineKeyboardButton(text="🌐 تغییر زبان (EN / FA)", callback_data="flow:lang"),
                 ],
+                [InlineKeyboardButton(text="📢 کانال اخبار و آموزش (@applify_news)", url=settings.required_channel_url)],
             ]
         )
     return InlineKeyboardMarkup(
@@ -479,8 +559,28 @@ def main_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="💳 Wallet & Upgrade", callback_data="flow:wallet"),
                 InlineKeyboardButton(text="🌐 Switch Language (EN / FA)", callback_data="flow:lang"),
             ],
+            [InlineKeyboardButton(text="📢 News Channel (@applify_news)", url=settings.required_channel_url)],
         ]
     )
+
+
+@dp.callback_query(F.data == "channel:verify")
+async def cb_verify_channel(callback: CallbackQuery, bot: Bot) -> None:
+    user_id = callback.from_user.id
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, str(user_id))
+        lang = mem.lang or "fa"
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        has_cv = _user_has_cv(bank)
+    if not await _is_channel_member(bot, user_id):
+        await callback.answer(
+            "❌ هنوز در کانال @applify_news عضو نشده‌اید!" if lang == "fa" else "❌ You have not joined @applify_news yet!",
+            show_alert=True,
+        )
+        return
+    await callback.answer("✅ عضویت شما تایید شد!" if lang == "fa" else "✅ Membership verified!")
+    if callback.message:
+        await callback.message.edit_text(_menu_text(lang, has_cv), reply_markup=main_menu_keyboard(lang))
 
 
 def _menu_text(lang: str, has_cv: bool) -> str:

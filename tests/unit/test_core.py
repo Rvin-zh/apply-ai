@@ -412,3 +412,25 @@ async def test_blu_bank_sms_parser_and_payment_api(tmp_path: Path, monkeypatch: 
             mem_addon = await get_or_create_memory(db, "u_addon")
             w_addon = get_wallet(mem_addon)
             assert w_addon == {"cv": 0, "cv_edits": 0, "sop": 0, "sop_edits": 3, "rec": 1, "rec_edits": 3}
+
+
+@pytest.mark.asyncio
+async def test_channel_membership_gate() -> None:
+    from types import SimpleNamespace
+    from app.bot.bot import _is_channel_member, channel_join_keyboard
+
+    class _FakeBot:
+        def __init__(self, status: str) -> None:
+            self._status = status
+
+        async def get_chat_member(self, chat_id: str, user_id: int):
+            _ = (chat_id, user_id)
+            return SimpleNamespace(status=self._status)
+
+    assert await _is_channel_member(_FakeBot("member"), 123) is True
+    assert await _is_channel_member(_FakeBot("administrator"), 123) is True
+    assert await _is_channel_member(_FakeBot("left"), 123) is False
+    assert await _is_channel_member(_FakeBot("kicked"), 123) is False
+    kb = channel_join_keyboard("fa")
+    assert kb.inline_keyboard[0][0].url == "https://t.me/applify_news"
+    assert kb.inline_keyboard[1][0].callback_data == "channel:verify"
