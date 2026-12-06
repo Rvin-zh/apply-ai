@@ -81,6 +81,8 @@ PAYMENT_PLANS: dict[str, dict] = {
 
 def get_wallet(mem: UserMemory) -> dict[str, int]:
     """Read current credit balances from UserMemory.fact_bank['_wallet']."""
+    if settings.is_free_user(mem.user_id):
+        return {k: 999 for k in PRO_PACKAGE_CREDITS}
     raw = (mem.fact_bank or {}).get("_wallet") or {}
     return {k: int(raw.get(k, 0)) for k in PRO_PACKAGE_CREDITS}
 
@@ -104,6 +106,8 @@ def grant_pro_package(mem: UserMemory) -> dict[str, int]:
 
 def consume_wallet_credit(mem: UserMemory, key: str) -> bool:
     """Decrement a wallet credit if > 0, returning True when consumed."""
+    if settings.is_free_user(mem.user_id):
+        return True
     fb = dict(mem.fact_bank or {})
     wallet = get_wallet(mem)
     if wallet.get(key, 0) <= 0:

@@ -46,7 +46,12 @@ class Settings(BaseSettings):
     payment_admin_api_secret: str = ""
     admin_telegram_username: str = "@applify_support"
     admin_telegram_chat_id: str = ""
+    free_user_ids: str = "5445439135,8281142691"
     payment_default_amount_toman: int = 3_000_000
+
+    def is_free_user(self, user_id: str) -> bool:
+        allowed = {x.strip() for x in (self.free_user_ids or "").split(",") if x.strip()}
+        return str(user_id).strip() in allowed
 
     data_dir: Path = Path("./data")
 

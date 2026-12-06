@@ -36,6 +36,8 @@ class CostTracker:
         self._rollover_if_needed()
         if self._global_spend >= settings.max_daily_usd_global:
             raise BudgetExceededError("Global daily LLM budget exceeded.")
+        if settings.is_free_user(user_id):
+            return
         if self._user_spend.get(user_id, 0.0) >= settings.max_daily_usd_per_user:
             raise BudgetExceededError(f"Daily LLM budget exceeded for user '{user_id}'.")
 

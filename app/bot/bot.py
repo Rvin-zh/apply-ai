@@ -1813,9 +1813,11 @@ async def _forward_receipt_to_admin(
 def _wallet_text_and_kb(mem: UserMemory) -> tuple[str, InlineKeyboardMarkup]:
     w = get_wallet(mem)
     lang = mem.lang
+    is_free = settings.is_free_user(mem.user_id)
     if lang == "fa":
+        free_banner = "🆓 <b>حساب تست / رایگان فعال است (دسترسی نامحدود)</b>\n\n" if is_free else ""
         txt = (
-            f"💳 <b>کیف پول و اعتبار حساب شما</b>\n"
+            f"{free_banner}💳 <b>کیف پول و اعتبار حساب شما</b>\n"
             f"• رزومه (CV): <b>{w['cv']}</b> | ویرایش رزومه: <b>{w['cv_edits']}</b>\n"
             f"• انگیزه‌نامه (SOP): <b>{w['sop']}</b> | ویرایش SOP: <b>{w['sop_edits']}</b>\n"
             f"• توصیه‌نامه: <b>{w['rec']}</b> | ویرایش توصیه‌نامه: <b>{w['rec_edits']}</b>\n\n"
