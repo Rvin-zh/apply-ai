@@ -1814,9 +1814,6 @@ def _wallet_text_and_kb(mem: UserMemory) -> tuple[str, InlineKeyboardMarkup]:
     w = get_wallet(mem)
     lang = mem.lang
     is_free = settings.is_free_user(mem.user_id)
-    card_num = settings.payment_card_number or "6219-8618-4464-5951"
-    iban = settings.payment_iban or "IR580560611828005500395501"
-    holder = settings.payment_card_holder or "فایق ظاهری"
     if lang == "fa":
         free_banner = "🆓 <b>حساب تست / رایگان فعال است (دسترسی نامحدود)</b>\n\n" if is_free else ""
         txt = (
@@ -1831,9 +1828,6 @@ def _wallet_text_and_kb(mem: UserMemory) -> tuple[str, InlineKeyboardMarkup]:
             f"• توصیه‌نامه جدید + ۳ ویرایش: <b>۹۰۰,۰۰۰ تومان</b>\n"
             f"• بسته ۳ ویرایش (CV یا SOP): <b>۴۵۰,۰۰۰</b> | توصیه‌نامه: <b>۳۵۰,۰۰۰</b>\n"
             f"• پکیج ۹ ویرایش کامل (CV + SOP + توصیه‌نامه): <b>۹۹۰,۰۰۰ تومان</b>\n\n"
-            f"🏦 <b>اطلاعات واریز (بلوبانک — {html.escape(holder)}):</b>\n"
-            f"• شماره کارت: <code>{html.escape(card_num)}</code>\n"
-            f"• شماره شبا: <code>{html.escape(iban)}</code>\n\n"
             f"پشتیبانی: {html.escape(settings.admin_telegram_username)}"
         )
         rows = [
@@ -1864,9 +1858,6 @@ def _wallet_text_and_kb(mem: UserMemory) -> tuple[str, InlineKeyboardMarkup]:
             f"• New Recommendation + 3 Edits: <b>900,000</b>\n"
             f"• 3 CV Edits / 3 SOP Edits: <b>450,000</b> | 3 Rec Edits: <b>350,000</b>\n"
             f"• 9-Edit Bundle (CV + SOP + Rec): <b>990,000</b>\n\n"
-            f"🏦 <b>Blu Bank Transfer ({html.escape(holder)}):</b>\n"
-            f"• Card Number: <code>{html.escape(card_num)}</code>\n"
-            f"• Sheba (IBAN): <code>{html.escape(iban)}</code>\n\n"
             f"Support: {html.escape(settings.admin_telegram_username)}"
         )
         rows = [
