@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.db.models import PaymentOrder, UserMemory
+from app.db.models import PaymentOrder, UserMemory, UserWallet
 from app.services.memory.store import get_or_create_memory
 
 _DIGIT_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -115,6 +115,61 @@ def consume_wallet_credit(mem: UserMemory, key: str) -> bool:
     wallet[key] -= 1
     fb["_wallet"] = wallet
     mem.fact_bank = fb
+    return True
+
+
+async def get_wallet_db(db: AsyncSession, user_id: str) -> dict[str, int]:
+    """Read current credit balances from UserWallet (migrating any legacy fact_bank['_wallet'])."""
+    if settings.is_free_user(user_id):
+        return {k: 999 for k in PRO_PACKAGE_CREDITS}
+    row = (await db.execute(select(UserWallet).where(UserWallet.user_id == user_id))).scalar_one_or_none()
+    if row is not None:
+        raw = row.credits or {}
+        return {k: int(raw.get(k, 0)) for k in PRO_PACKAGE_CREDITS}
+    # Legacy fallback if user had credits in UserMemory.fact_bank['_wallet']
+    mem = (await db.execute(select(UserMemory).where(UserMemory.user_id == user_id))).scalar_one_or_none()
+    if mem is not None and isinstance((mem.fact_bank or {}).get("_wallet"), dict):
+        legacy = {k: int((mem.fact_bank["_wallet"]).get(k, 0)) for k in PRO_PACKAGE_CREDITS}
+        row = UserWallet(user_id=user_id, credits=legacy)
+        db.add(row)
+        await db.flush()
+        return legacy
+    return {k: 0 for k in PRO_PACKAGE_CREDITS}
+
+
+async def grant_plan_credits_db(db: AsyncSession, user_id: str, plan_name: str) -> dict[str, int]:
+    """Add plan credits directly into independent UserWallet table."""
+    plan = PAYMENT_PLANS.get(plan_name) or PAYMENT_PLANS["pro"]
+    wallet = await get_wallet_db(db, user_id)
+    if settings.is_free_user(user_id):
+        return wallet
+    for k, v in plan["credits"].items():
+        wallet[k] = wallet.get(k, 0) + v
+    row = (await db.execute(select(UserWallet).where(UserWallet.user_id == user_id))).scalar_one_or_none()
+    if row is None:
+        row = UserWallet(user_id=user_id, credits=wallet)
+        db.add(row)
+    else:
+        row.credits = dict(wallet)
+    await db.flush()
+    return wallet
+
+
+async def consume_wallet_credit_db(db: AsyncSession, user_id: str, key: str) -> bool:
+    """Decrement a credit from independent UserWallet table if > 0."""
+    if settings.is_free_user(user_id):
+        return True
+    wallet = await get_wallet_db(db, user_id)
+    if wallet.get(key, 0) <= 0:
+        return False
+    wallet[key] -= 1
+    row = (await db.execute(select(UserWallet).where(UserWallet.user_id == user_id))).scalar_one_or_none()
+    if row is None:
+        row = UserWallet(user_id=user_id, credits=wallet)
+        db.add(row)
+    else:
+        row.credits = dict(wallet)
+    await db.flush()
     return True
 
 
@@ -226,6 +281,7 @@ async def confirm_payment_order(
     order.confirmed_at = datetime.now(timezone.utc)
 
     mem = await get_or_create_memory(db, order.user_id)
+    await grant_plan_credits_db(db, order.user_id, order.plan_name)
     grant_plan_credits(mem, order.plan_name)
     rules = [r for r in (mem.user_rules or []) if not r.startswith("paid_plan=")]
     rules.append(f"paid_plan={order.plan_name}")

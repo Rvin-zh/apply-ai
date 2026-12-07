@@ -5,6 +5,7 @@ import html
 import json
 import re
 from pathlib import Path
+import uuid
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
@@ -31,18 +32,25 @@ from app.core.logging import logger
 from app.db.models import PaymentOrder, UniversityKnowledge, UserMemory
 from app.db.session import async_session_factory, init_db
 from app.i18n import t
-from app.schemas.facts import EducationEntry, ProjectEntry, RecommendationInputs, VerifiedFactBank
+from app.schemas.facts import EducationEntry, ProjectEntry, RecommendationInputs, SOPInputs, VerifiedFactBank
 from app.services.cv.enhancer import apply_cv_improvements, apply_user_doc_edit, generate_structured_cv_layout, translate_ta_to_english, translate_volunteer_to_english
 from app.services.cv.parser import parse_cv_deterministic
 from app.services.drafting.validator import validate_step_answer
 from app.services.evaluator.scorer import evaluate_cv_comprehensive
-from app.services.memory.store import build_prompt_context, get_or_create_memory, update_working_state, upsert_fact_slice
+from app.services.memory.store import (
+    build_prompt_context,
+    get_latest_document_draft,
+    get_or_create_memory,
+    save_document_draft,
+    update_working_state,
+    upsert_fact_slice,
+)
 from app.services.payments.card_to_card import (
     PAYMENT_PLANS,
     confirm_payment_order,
-    consume_wallet_credit,
+    consume_wallet_credit_db,
     create_payment_order,
-    get_wallet,
+    get_wallet_db,
     reject_payment_order,
 )
 from app.services.recommender.prof_lookup import find_professor_email, lookup_professor_candidates
@@ -231,15 +239,25 @@ def actions_keyboard(lang: str, show_improve: bool = True, is_improved: bool = F
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _save_last_doc(mem: UserMemory, doc_type: str, doc_dict: dict, extra: dict | None = None) -> None:
-    fb = dict(mem.fact_bank or {})
-    last_docs = dict(fb.get("_last_docs") or {})
-    entry = dict(doc_dict)
-    if extra:
-        entry["_extra"] = extra
-    last_docs[doc_type] = entry
-    fb["_last_docs"] = last_docs
-    mem.fact_bank = fb
+def _draft_output_dir(user_id: str) -> Path:
+    out_dir = settings.outputs_dir / f"{user_id}_{uuid.uuid4().hex[:8]}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
+def _set_user_rule_kv(mem: UserMemory, key: str, value: str | None) -> None:
+    rules = [r for r in (mem.user_rules or []) if not r.startswith(f"{key}=")]
+    if value is not None:
+        rules.append(f"{key}={value}")
+    mem.user_rules = rules[-10:]
+
+
+def _get_user_rule_kv(mem: UserMemory, key: str) -> str:
+    prefix = f"{key}="
+    for r in reversed(mem.user_rules or []):
+        if r.startswith(prefix):
+            return r.split("=", 1)[1]
+    return ""
 
 
 def _doc_edit_keyboard(lang: str, doc_type: str) -> InlineKeyboardMarkup:
@@ -253,7 +271,7 @@ def _doc_edit_keyboard(lang: str, doc_type: str) -> InlineKeyboardMarkup:
 
 
 async def _render_and_send_cv(mem: UserMemory, target_msg: Message, db: AsyncSession | None = None) -> None:
-    """Render both PDF and DOCX for the user's CV and send them with clean applicant-based filenames."""
+    """Render both PDF and DOCX for the user's CV into a unique draft dir and save independently of fact_bank."""
     bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
     full_cv = await generate_structured_cv_layout(
         bank,
@@ -262,13 +280,14 @@ async def _render_and_send_cv(mem: UserMemory, target_msg: Message, db: AsyncSes
         target_degrees=mem.target_degrees,
     )
     stem = _person_file_stem(full_cv.name or bank.identity.full_name, mem.user_id)
-    out_pdf: Path = settings.outputs_dir / f"CV_{stem}.pdf"
-    out_docx: Path = settings.outputs_dir / f"CV_{stem}.docx"
+    out_dir = _draft_output_dir(mem.user_id)
+    out_pdf: Path = out_dir / f"CV_{stem}.pdf"
+    out_docx: Path = out_dir / f"CV_{stem}.docx"
     page_sz = "letter" if "letter" in (bank.cv_layout or "") else "a4"
     tgt_pages = 2 if "2page" in (bank.cv_layout or "") else 1
     cv_dict = full_cv.model_dump()
-    _save_last_doc(mem, "cv", cv_dict, extra={"page_sz": page_sz, "tgt_pages": tgt_pages, "stem": stem})
     if db is not None:
+        await save_document_draft(db, mem.user_id, "cv", cv_dict, extra={"page_sz": page_sz, "tgt_pages": tgt_pages, "stem": stem})
         await db.commit()
     await asyncio.to_thread(render_academic_cv_pdf, cv_dict, out_pdf, page_size_name=page_sz, target_pages=tgt_pages)
     await asyncio.to_thread(render_academic_cv_docx, cv_dict, out_docx)
@@ -762,6 +781,7 @@ async def cmd_new_sop(message: Message) -> None:
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
         lang = mem.lang
         if not _user_has_cv(bank):
+            _set_user_rule_kv(mem, "pending_intent", "sop")
             update_working_state(mem, step="ask_has_cv")
             await db.commit()
             msg = (
@@ -771,6 +791,8 @@ async def cmd_new_sop(message: Message) -> None:
             )
             await message.answer(msg, reply_markup=has_cv_keyboard(lang))
             return
+        upsert_fact_slice(mem, "sop_inputs", SOPInputs())
+        _set_user_rule_kv(mem, "pending_intent", None)
         update_working_state(mem, step="awaiting_sop_question")
         await db.commit()
         txt = t("ask_sop_question", lang, projects=_format_sop_projects_hint(bank, lang))
@@ -785,6 +807,7 @@ async def cmd_new_rec(message: Message) -> None:
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
         lang = mem.lang
         if not _user_has_cv(bank):
+            _set_user_rule_kv(mem, "pending_intent", "rec")
             update_working_state(mem, step="ask_has_cv")
             await db.commit()
             msg = (
@@ -798,6 +821,8 @@ async def cmd_new_rec(message: Message) -> None:
         home_uni = _extract_clean_uni(raw_uni) if raw_uni else ""
         bank.rec_inputs = RecommendationInputs()
         upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+        _set_user_rule_kv(mem, "rec_keep_typed", None)
+        _set_user_rule_kv(mem, "pending_intent", None)
         update_working_state(mem, step="awaiting_rec_uni")
         await db.commit()
     if home_uni:
@@ -1126,6 +1151,42 @@ async def cb_improve_skip(callback: CallbackQuery) -> None:
         await _ask_next_improve_question(db, mem, callback.message, edit=True)
 
 
+def _ai_suggest_keyboard(lang: str) -> InlineKeyboardMarkup:
+    if lang == "fa":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✅ استفاده", callback_data="ai_suggest:use"),
+                    InlineKeyboardButton(text="✏️ ویرایش", callback_data="ai_suggest:edit"),
+                    InlineKeyboardButton(text="⏭️ رد کردن", callback_data="ai_suggest:skip"),
+                ]
+            ]
+        )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Use", callback_data="ai_suggest:use"),
+                InlineKeyboardButton(text="✏️ Edit", callback_data="ai_suggest:edit"),
+                InlineKeyboardButton(text="⏭️ Skip", callback_data="ai_suggest:skip"),
+            ]
+        ]
+    )
+
+
+def _find_cv_evidence_snippet(raw_cv_text: str, question: str) -> str:
+    """Return the first CV line sharing meaningful keywords with the question, if any."""
+    stop = {"what", "which", "your", "with", "that", "this", "from", "have", "about", "were", "the", "and", "for"}
+    kws = [w.lower() for w in re.findall(r"[A-Za-z0-9_+-]{4,}", question or "") if w.lower() not in stop]
+    for line in (raw_cv_text or "").splitlines():
+        clean = line.strip()
+        if len(clean) < 12 or clean.startswith("[Q]"):
+            continue
+        low = clean.lower()
+        if any(k in low for k in kws):
+            return clean[:180]
+    return ""
+
+
 @dp.callback_query(F.data == "improve:ai_fill")
 async def cb_improve_ai_fill(callback: CallbackQuery) -> None:
     await callback.answer("⏳ Drafting...", show_alert=False)
@@ -1137,7 +1198,7 @@ async def cb_improve_ai_fill(callback: CallbackQuery) -> None:
         current_q = qs[0] if qs else "CV detail"
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
 
-        await callback.message.edit_text("⏳ در حال نگارش پاسخ منطقی و طبیعی..." if lang == "fa" else "⏳ Drafting realistic, human-sounding answer...")
+        await callback.message.edit_text("⏳ در حال نگارش پیشنهاد منطقی و طبیعی..." if lang == "fa" else "⏳ Drafting suggestion from your CV...")
 
         from pydantic_ai import Agent
         from app.core.cost_control import cost_tracker
@@ -1150,23 +1211,52 @@ async def cb_improve_ai_fill(callback: CallbackQuery) -> None:
                 system_prompt=(
                     f"Write a concise (1-2 sentence), realistic, understated, human-sounding English answer to the CV question, "
                     f"grounded strictly in the applicant's existing CV facts (clarify the architecture, tools, or verification method actually used). "
-                    f"Do NOT invent numbers, AND NEVER write negative disclaimers like 'no metrics were reported' or 'not specified'. Follow:\n{HUMANIZER_SEPIA_RULES}"
+                    f"If the CV lacks evidence for the question, briefly state only what IS in the CV without inventing metrics. Follow:\n{HUMANIZER_SEPIA_RULES}"
                 ),
             )
-            res = await agent.run(f"Question: {current_q}\nExisting CV:\n{bank.raw_cv_text[:2500]}")
+            res = await agent.run(f"Question: {current_q}\nExisting CV:\n{bank.raw_cv_text}")
             u = res.usage
             cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
             ai_ans = str(res.output).strip()
+            if not ai_ans:
+                raise RuntimeError("Empty AI response")
         except Exception:
-            ai_ans = "Focused on clean implementation, reproducible evaluation, and modular architecture."
+            retry_kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="🔄 تلاش مجدد" if lang == "fa" else "🔄 Retry AI",
+                            callback_data="improve:ai_fill",
+                        ),
+                        InlineKeyboardButton(
+                            text="⏭️ رد کردن" if lang == "fa" else "⏭️ Skip",
+                            callback_data="improve:skip",
+                        ),
+                    ]
+                ]
+            )
+            err_msg = (
+                f"⚠️ دریافت پیشنهاد از مدل ناموفق بود. می‌توانید دوباره تلاش کنید یا پاسخ خود را مستقیماً تایپ و ارسال کنید.\n\n❓ <b>{html.escape(current_q)}</b>"
+                if lang == "fa"
+                else f"⚠️ Could not generate an AI suggestion right now. You can retry below or type and send your own answer.\n\n❓ <b>{html.escape(current_q)}</b>"
+            )
+            await callback.message.edit_text(err_msg, reply_markup=retry_kb)
+            return
 
-        bank.raw_cv_text = f"{bank.raw_cv_text[:6500]}\n[Q]: {current_q}\n[A (AI-assisted)]: {ai_ans}"
-        mem.fact_bank = bank.model_dump()
-        if qs:
-            qs.pop(0)
-            mem.pending_fields = qs
+        _set_user_rule_kv(
+            mem,
+            "pending_ai_fill",
+            json.dumps({"kind": "improve", "step": current_q, "text": ai_ans}, ensure_ascii=False),
+        )
         await db.commit()
-        await _ask_next_improve_question(db, mem, callback.message, edit=True)
+        evidence = _find_cv_evidence_snippet(bank.raw_cv_text, current_q)
+        if lang == "fa":
+            ev_line = f"\n📌 <i>خط مرتبط در رزومه:</i> «{html.escape(evidence)}»" if evidence else "\n⚠️ <i>شواهد مستقیم در رزومه یافت نشد؛ قبل از تایید بررسی یا ویرایش کنید.</i>"
+            preview = f"🤖 <b>متن پیشنهادی برای رزومه:</b>\n\n«{html.escape(ai_ans)}»{ev_line}\n\nلطفاً یکی از گزینه‌ها را انتخاب کنید:"
+        else:
+            ev_line = f"\n📌 <i>From your CV:</i> “{html.escape(evidence)}”" if evidence else "\n⚠️ <i>No direct CV match found; please verify or edit before confirming.</i>"
+            preview = f"🤖 <b>Proposed CV wording:</b>\n\n“{html.escape(ai_ans)}”{ev_line}\n\nPlease confirm how to proceed:"
+        await callback.message.edit_text(preview, reply_markup=_ai_suggest_keyboard(lang))
 
 
 async def _get_uni_cv_requirements(db: AsyncSession, mem: UserMemory) -> list[str]:
@@ -1367,11 +1457,12 @@ async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, use
         doc_dict, plain, stats = await generate_sop_document(ctx, meta, user_id=user_id)
         upsert_fact_slice(mem, "sop_themes_summary", plain[:300])
         stem = _person_file_stem(bank.identity.full_name, user_id)
-        _save_last_doc(mem, "sop", doc_dict, extra={"stem": stem})
+        await save_document_draft(db, user_id, "sop", doc_dict, extra={"stem": stem})
         update_working_state(mem, step="ready_to_render", turn_summary="Drafted SOP")
         await db.commit()
-        out_pdf = settings.outputs_dir / f"SOP_{stem}.pdf"
-        out_docx = settings.outputs_dir / f"SOP_{stem}.docx"
+        draft_dir = _draft_output_dir(user_id)
+        out_pdf = draft_dir / f"SOP_{stem}.pdf"
+        out_docx = draft_dir / f"SOP_{stem}.docx"
         render_document_pdf(doc_dict, out_pdf)
         render_document_docx(doc_dict, out_docx)
         ready_msg = (
@@ -1401,6 +1492,7 @@ async def cb_start_sop(callback: CallbackQuery) -> None:
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
         lang = mem.lang
         if not _user_has_cv(bank):
+            _set_user_rule_kv(mem, "pending_intent", "sop")
             update_working_state(mem, step="ask_has_cv")
             await db.commit()
             msg = (
@@ -1410,6 +1502,9 @@ async def cb_start_sop(callback: CallbackQuery) -> None:
             )
             await callback.message.answer(msg, reply_markup=has_cv_keyboard(lang))
             return
+        bank.sop_inputs = SOPInputs()
+        upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+        _set_user_rule_kv(mem, "pending_ai_fill", "")
         update_working_state(mem, step="awaiting_sop_question")
         await db.commit()
         txt = t("ask_sop_question", lang, projects=_format_sop_projects_hint(bank, lang))
@@ -1424,42 +1519,155 @@ async def cb_sop_ai_fill(callback: CallbackQuery) -> None:
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
         lang = mem.lang
-        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
         await callback.message.edit_text(
-            "🤖 Drafting a natural, human-sounding answer from your CV & target profile..."
+            "🤖 Drafting a proposed answer from your CV & target profile..."
             if lang == "en"
-            else "🤖 در حال نگارش پاسخ طبیعی و انسانی بر اساس رزومه و دانشگاه هدف..."
+            else "🤖 در حال آماده‌سازی پیشنهاد پاسخ بر اساس رزومه و دانشگاه هدف..."
         )
         uni_ctx = await _build_sop_uni_context(db, mem, lang)
         fact_summary = build_prompt_context(mem, ["identity", "education", "projects", "research_experience", "work_experience", "skills"])
-        ai_ans = await draft_sop_step_ai_answer(
-            step_tag=step_tag,
-            fact_summary=fact_summary,
-            target_uni=mem.target_university or "Target University",
-            uni_context=uni_ctx,
-            user_id=user_id,
-            lang=lang,
+        try:
+            ai_ans = await draft_sop_step_ai_answer(
+                step_tag=step_tag,
+                fact_summary=fact_summary,
+                target_uni=mem.target_university or "Target University",
+                uni_context=uni_ctx,
+                user_id=user_id,
+                lang=lang,
+            )
+            if not ai_ans:
+                raise RuntimeError("Empty AI response")
+        except Exception:
+            retry_kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="🔄 تلاش مجدد" if lang == "fa" else "🔄 Retry AI",
+                            callback_data=f"sop:ai_fill:{step_tag}",
+                        ),
+                        InlineKeyboardButton(
+                            text="⏭️ رد کردن" if lang == "fa" else "⏭️ Skip",
+                            callback_data=f"sop:skip_{step_tag}",
+                        ),
+                    ]
+                ]
+            )
+            err_msg = (
+                "⚠️ دریافت پیشنهاد از مدل ناموفق بود. می‌توانید دوباره تلاش کنید یا پاسخ خود را مستقیماً تایپ و ارسال کنید."
+                if lang == "fa"
+                else "⚠️ Could not generate an AI suggestion right now. You can retry below or type and send your own answer."
+            )
+            await callback.message.edit_text(err_msg, reply_markup=retry_kb)
+            return
+
+        _set_user_rule_kv(
+            mem,
+            "pending_ai_fill",
+            json.dumps({"kind": "sop", "step": step_tag, "text": ai_ans}, ensure_ascii=False),
         )
+        await db.commit()
+        preview = (
+            f"🤖 <b>پاسخ پیشنهادی برای SOP:</b>\n\n«{html.escape(ai_ans)}»\n\nآیا از این متن استفاده شود؟"
+            if lang == "fa"
+            else f"🤖 <b>Proposed SOP wording:</b>\n\n“{html.escape(ai_ans)}”\n\nUse this wording or edit it?"
+        )
+        await callback.message.edit_text(preview, reply_markup=_ai_suggest_keyboard(lang))
+
+
+@dp.callback_query(F.data.startswith("ai_suggest:"))
+async def cb_ai_suggest_action(callback: CallbackQuery) -> None:
+    await callback.answer()
+    action = callback.data.split(":", 1)[1]
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        raw_prop = _get_user_rule_kv(mem, "pending_ai_fill")
+        if not raw_prop:
+            await callback.message.edit_text(
+                "⚠️ پیشنهادی در انتظار تایید نیست." if lang == "fa" else "⚠️ No pending suggestion to confirm."
+            )
+            return
+        try:
+            prop = json.loads(raw_prop)
+        except Exception:
+            _set_user_rule_kv(mem, "pending_ai_fill", "")
+            await db.commit()
+            await callback.message.edit_text("⚠️ Invalid suggestion state.")
+            return
+
+        kind = prop.get("kind")
+        step_tag = prop.get("step", "")
+        proposed_text = prop.get("text", "")
+        _set_user_rule_kv(mem, "pending_ai_fill", "")
+
+        if action == "edit":
+            await db.commit()
+            edit_msg = (
+                f"✏️ لطفاً متن نهایی خود را تایپ و ارسال کنید (می‌توانید متن زیر را کپی و ویرایش کنید):\n\n<code>{html.escape(proposed_text)}</code>"
+                if lang == "fa"
+                else f"✏️ Please type and send your preferred answer (you can copy and edit the draft below):\n\n<code>{html.escape(proposed_text)}</code>"
+            )
+            await callback.message.edit_text(edit_msg)
+            return
+
+        if action == "skip":
+            if kind == "improve":
+                qs = list(mem.pending_fields or [])
+                if qs:
+                    qs.pop(0)
+                    mem.pending_fields = qs
+                await db.commit()
+                await _ask_next_improve_question(db, mem, callback.message, edit=True)
+                return
+            await db.commit()
+            if step_tag == "question":
+                await _advance_to_sop_proof(callback.message, db, mem, lang, edit=True)
+            elif step_tag == "proof":
+                await _advance_to_sop_fit(callback.message, db, mem, lang, edit=True)
+            elif step_tag == "fit":
+                await _advance_to_sop_goal(callback.message, db, mem, lang, edit=True)
+            elif step_tag == "goal":
+                await _finalize_sop(callback.message, mem, db, user_id, lang)
+            return
+
+        # action == "use"
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        if kind == "improve":
+            bank.raw_cv_text = f"{bank.raw_cv_text[:12000]}\n[Q]: {step_tag}\n[A (confirmed)]: {proposed_text}"
+            mem.fact_bank = bank.model_dump()
+            qs = list(mem.pending_fields or [])
+            if qs:
+                qs.pop(0)
+                mem.pending_fields = qs
+            await db.commit()
+            await callback.message.edit_text(f"✅ {html.escape(proposed_text)}")
+            await _ask_next_improve_question(db, mem, callback.message, edit=False)
+            return
+
         if step_tag == "question":
-            bank.sop_inputs.core_question = ai_ans
-            upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
-            await callback.message.edit_text(f"✅ {html.escape(ai_ans)}")
-            await _advance_to_sop_proof(callback.message, db, mem, lang, edit=False)
-        elif step_tag == "proof":
-            bank.sop_inputs.strongest_proof_titles = [ai_ans]
-            upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
-            await callback.message.edit_text(f"✅ {html.escape(ai_ans)}")
-            await _advance_to_sop_fit(callback.message, db, mem, lang, edit=False)
-        elif step_tag == "fit":
-            bank.sop_inputs.selected_courses_labs = [ai_ans]
-            upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
-            await callback.message.edit_text(f"✅ {html.escape(ai_ans)}")
-            await _advance_to_sop_goal(callback.message, db, mem, lang, edit=False)
-        elif step_tag == "goal":
-            bank.sop_inputs.post_grad_goal = ai_ans
+            bank.sop_inputs.core_question = proposed_text
             upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
             await db.commit()
-            await callback.message.edit_text(f"✅ {html.escape(ai_ans)}")
+            await callback.message.edit_text(f"✅ {html.escape(proposed_text)}")
+            await _advance_to_sop_proof(callback.message, db, mem, lang, edit=False)
+        elif step_tag == "proof":
+            bank.sop_inputs.strongest_proof_titles = [proposed_text]
+            upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+            await db.commit()
+            await callback.message.edit_text(f"✅ {html.escape(proposed_text)}")
+            await _advance_to_sop_fit(callback.message, db, mem, lang, edit=False)
+        elif step_tag == "fit":
+            bank.sop_inputs.selected_courses_labs = [proposed_text]
+            upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+            await db.commit()
+            await callback.message.edit_text(f"✅ {html.escape(proposed_text)}")
+            await _advance_to_sop_goal(callback.message, db, mem, lang, edit=False)
+        elif step_tag == "goal":
+            bank.sop_inputs.post_grad_goal = proposed_text
+            upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+            await db.commit()
+            await callback.message.edit_text(f"✅ {html.escape(proposed_text)}")
             await _finalize_sop(callback.message, mem, db, user_id, lang)
 
 
@@ -1525,6 +1733,7 @@ async def cb_start_rec(callback: CallbackQuery) -> None:
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
         lang = mem.lang
         if not _user_has_cv(bank):
+            _set_user_rule_kv(mem, "pending_intent", "rec")
             update_working_state(mem, step="ask_has_cv")
             await db.commit()
             msg = (
@@ -1541,6 +1750,7 @@ async def cb_start_rec(callback: CallbackQuery) -> None:
             upsert_fact_slice(mem, "education", bank.education)
         bank.rec_inputs = RecommendationInputs()
         upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+        _set_user_rule_kv(mem, "rec_keep_typed", "")
         update_working_state(mem, step="awaiting_rec_uni")
         await db.commit()
         lang = mem.lang
@@ -1600,6 +1810,7 @@ async def cb_rec_prof_pick(callback: CallbackQuery) -> None:
         chosen = candidates[idx] if 0 <= idx < len(candidates) else ""
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
         if chosen and chosen != "__keep__":
+            _set_user_rule_kv(mem, "rec_keep_typed", "")
             try:
                 cand = json.loads(chosen)
                 if cand.get("full_name_en"):
@@ -1612,6 +1823,8 @@ async def cb_rec_prof_pick(callback: CallbackQuery) -> None:
             except Exception:
                 bank.rec_inputs.professor_title = chosen
             upsert_fact_slice(mem, "rec_inputs", bank.rec_inputs)
+        elif chosen == "__keep__":
+            _set_user_rule_kv(mem, "rec_keep_typed", "1")
         update_working_state(mem, step="awaiting_rec_duration_format", pending_fields=[])
         await db.commit()
     await callback.message.edit_text(t("ask_rec_duration_format", lang), reply_markup=duration_format_keyboard(lang))
@@ -1769,7 +1982,7 @@ async def _finalize_recommendation(
         uni_phone = header.phone or ""
     letterhead = " | ".join(p for p in [uni_name, uni_location, uni_domain] if p) or home_uni
 
-    if not bank.rec_inputs.professor_title and bank.rec_inputs.professor_name:
+    if not bank.rec_inputs.professor_title and bank.rec_inputs.professor_name and _get_user_rule_kv(mem, "rec_keep_typed") != "1":
         auto_cands = await lookup_professor_candidates(
             bank.rec_inputs.professor_name, uni_name, uni_domain=uni_domain, user_id=user_id
         )
@@ -1809,11 +2022,12 @@ async def _finalize_recommendation(
     try:
         doc_dict, _, stats = await generate_recommendation_document(ctx, meta, user_id=user_id)
         stem = _person_file_stem(bank.identity.full_name, user_id)
-        _save_last_doc(mem, "rec", doc_dict, extra={"stem": stem, "home_logo": home_logo or ""})
+        await save_document_draft(db, user_id, "rec", doc_dict, extra={"stem": stem, "home_logo": home_logo or ""})
         update_working_state(mem, step="ready_to_render", turn_summary="Drafted Recommendation")
         await db.commit()
-        out_docx = settings.outputs_dir / f"Recommendation_Letter_{stem}.docx"
-        out_pdf = settings.outputs_dir / f"Recommendation_Letter_{stem}.pdf"
+        draft_dir = _draft_output_dir(user_id)
+        out_docx = draft_dir / f"Recommendation_Letter_{stem}.docx"
+        out_pdf = draft_dir / f"Recommendation_Letter_{stem}.pdf"
         render_recommendation_docx(doc_dict, out_docx, logo_path=home_logo)
         render_document_pdf(doc_dict, out_pdf, logo_path=home_logo)
         ready_msg = (
@@ -1910,8 +2124,8 @@ async def _forward_receipt_to_admin(
     return order.id
 
 
-def _wallet_text_and_kb(mem: UserMemory) -> tuple[str, InlineKeyboardMarkup]:
-    w = get_wallet(mem)
+def _wallet_text_and_kb(mem: UserMemory, wallet: dict[str, int] | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    w = wallet if wallet is not None else get_wallet(mem)
     lang = mem.lang
     is_free = settings.is_free_user(mem.user_id)
     if lang == "fa":
@@ -2031,7 +2245,8 @@ async def cmd_wallet(message: Message) -> None:
     user_id = str(message.from_user.id)
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
-        txt, kb = _wallet_text_and_kb(mem)
+        w = await get_wallet_db(db, user_id)
+        txt, kb = _wallet_text_and_kb(mem, wallet=w)
     await message.answer(txt, reply_markup=kb)
 
 
@@ -2041,7 +2256,8 @@ async def cb_open_wallet(callback: CallbackQuery) -> None:
     user_id = str(callback.from_user.id)
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
-        txt, kb = _wallet_text_and_kb(mem)
+        w = await get_wallet_db(db, user_id)
+        txt, kb = _wallet_text_and_kb(mem, wallet=w)
     await callback.message.answer(txt, reply_markup=kb)
 
 
@@ -2071,8 +2287,8 @@ async def cb_edit_doc(callback: CallbackQuery) -> None:
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
         lang = mem.lang
-        last_docs = (mem.fact_bank or {}).get("_last_docs") or {}
-        if doc_type not in last_docs:
+        draft = await get_latest_document_draft(db, user_id, doc_type)
+        if draft is None:
             msg = "⚠️ ابتدا این فایل را بسازید، سپس ویرایش کنید." if lang == "fa" else "⚠️ Please generate the document first before editing."
             await callback.message.answer(msg)
             return
@@ -2166,6 +2382,30 @@ async def handle_cv_upload(message: Message, bot: Bot) -> None:
             summary + "\n\n" + ("🔍 Evaluating your CV against target university metrics..." if lang == "en" else "🔍 در حال ارزیابی رزومه شما بر اساس معیارهای دانشگاه هدف...")
         )
         await _send_score_card(db, mem, status_msg, edit=True)
+        pending_intent = _get_user_rule_kv(mem, "pending_intent")
+        if pending_intent in ("sop", "rec"):
+            _set_user_rule_kv(mem, "pending_intent", "")
+            await db.commit()
+            if pending_intent == "sop":
+                cont_txt = (
+                    "✅ رزومه شما ثبت شد! حالا می‌توانید نگارش انگیزه‌نامه (SOP) را ادامه دهید:"
+                    if lang == "fa"
+                    else "✅ CV saved! Ready to continue drafting your Statement of Purpose (SOP):"
+                )
+                cont_btn = "✍️ ادامه نگارش SOP" if lang == "fa" else "✍️ Continue to SOP"
+            else:
+                cont_txt = (
+                    "✅ رزومه شما ثبت شد! حالا می‌توانید نگارش توصیه‌نامه را ادامه دهید:"
+                    if lang == "fa"
+                    else "✅ CV saved! Ready to continue drafting your Recommendation Letter:"
+                )
+                cont_btn = "📨 ادامه نگارش توصیه‌نامه" if lang == "fa" else "📨 Continue to Recommendation"
+            await message.answer(
+                cont_txt,
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text=cont_btn, callback_data=f"flow:{pending_intent}")]]
+                ),
+            )
 
 
 @dp.message(F.text.in_({"🏠 منوی اصلی", "🏠 Main Menu"}))
@@ -2219,9 +2459,8 @@ async def handle_text_step(message: Message, bot: Bot | None = None) -> None:
 
         if step.startswith("awaiting_doc_edit:"):
             doc_type = step.split(":", 1)[1]
-            last_docs = dict((mem.fact_bank or {}).get("_last_docs") or {})
-            doc_dict = last_docs.get(doc_type)
-            if not doc_dict:
+            draft = await get_latest_document_draft(db, user_id, doc_type)
+            if draft is None:
                 update_working_state(mem, step="ready_to_render")
                 await db.commit()
                 await message.answer("⚠️ فایل قبلی پیدا نشد." if lang == "fa" else "⚠️ Previous document not found.")
@@ -2231,37 +2470,58 @@ async def handle_text_step(message: Message, bot: Bot | None = None) -> None:
                 if lang == "fa"
                 else "✏️ Applying your edit... Please wait until generation finishes and do not send messages."
             )
-            extra = doc_dict.get("_extra") or {}
-            clean_doc = {k: v for k, v in doc_dict.items() if k != "_extra"}
-            edited_doc = await apply_user_doc_edit(clean_doc, val.cleaned_value, user_id=user_id, doc_type=doc_type)
-            consume_wallet_credit(mem, f"{doc_type}_edits")
-            _save_last_doc(mem, doc_type, edited_doc, extra=extra)
-            update_working_state(mem, step="ready_to_render", turn_summary=f"Edited {doc_type}")
-            await db.commit()
+            extra = dict(draft.extra or {})
+            clean_doc = dict(draft.doc_dict or {})
+            edited_doc, changed = await apply_user_doc_edit(clean_doc, val.cleaned_value, user_id=user_id, doc_type=doc_type)
+            if not changed:
+                update_working_state(mem, step="ready_to_render", turn_summary=f"Edit unchanged {doc_type}")
+                await db.commit()
+                await wait.delete()
+                no_chg_msg = (
+                    "⚠️ ویرایش اعمال نشد (تغییری در متن ایجاد نشد یا خطای مدل رخ داد). اعتباری از کیف پول شما کسر نشد."
+                    if lang == "fa"
+                    else "⚠️ Edit could not be applied (no change or model error). No edit credit was deducted."
+                )
+                await message.answer(no_chg_msg, reply_markup=_doc_edit_keyboard(lang, doc_type))
+                return
 
             stem = extra.get("stem") or _person_file_stem("", user_id)
-            if doc_type == "cv":
-                out_pdf = settings.outputs_dir / f"CV_{stem}.pdf"
-                out_docx = settings.outputs_dir / f"CV_{stem}.docx"
-                await asyncio.to_thread(
-                    render_academic_cv_pdf,
-                    edited_doc,
-                    out_pdf,
-                    page_size_name=extra.get("page_sz", "a4"),
-                    target_pages=int(extra.get("tgt_pages", 1)),
-                )
-                await asyncio.to_thread(render_academic_cv_docx, edited_doc, out_docx)
-            elif doc_type == "sop":
-                out_pdf = settings.outputs_dir / f"SOP_{stem}.pdf"
-                out_docx = settings.outputs_dir / f"SOP_{stem}.docx"
-                await asyncio.to_thread(render_document_pdf, edited_doc, out_pdf)
-                await asyncio.to_thread(render_document_docx, edited_doc, out_docx)
-            else:
-                out_pdf = settings.outputs_dir / f"Recommendation_Letter_{stem}.pdf"
-                out_docx = settings.outputs_dir / f"Recommendation_Letter_{stem}.docx"
-                logo = extra.get("home_logo") or None
-                await asyncio.to_thread(render_document_pdf, edited_doc, out_pdf, logo_path=logo)
-                await asyncio.to_thread(render_recommendation_docx, edited_doc, out_docx, logo_path=logo)
+            draft_dir = _draft_output_dir(user_id)
+            try:
+                if doc_type == "cv":
+                    out_pdf = draft_dir / f"CV_{stem}.pdf"
+                    out_docx = draft_dir / f"CV_{stem}.docx"
+                    await asyncio.to_thread(
+                        render_academic_cv_pdf,
+                        edited_doc,
+                        out_pdf,
+                        page_size_name=extra.get("page_sz", "a4"),
+                        target_pages=int(extra.get("tgt_pages", 1)),
+                    )
+                    await asyncio.to_thread(render_academic_cv_docx, edited_doc, out_docx)
+                elif doc_type == "sop":
+                    out_pdf = draft_dir / f"SOP_{stem}.pdf"
+                    out_docx = draft_dir / f"SOP_{stem}.docx"
+                    await asyncio.to_thread(render_document_pdf, edited_doc, out_pdf)
+                    await asyncio.to_thread(render_document_docx, edited_doc, out_docx)
+                else:
+                    out_pdf = draft_dir / f"Recommendation_Letter_{stem}.pdf"
+                    out_docx = draft_dir / f"Recommendation_Letter_{stem}.docx"
+                    logo = extra.get("home_logo") or None
+                    await asyncio.to_thread(render_document_pdf, edited_doc, out_pdf, logo_path=logo)
+                    await asyncio.to_thread(render_recommendation_docx, edited_doc, out_docx, logo_path=logo)
+            except Exception as exc:
+                logger.exception("Render failed after doc edit")
+                update_working_state(mem, step="ready_to_render", turn_summary=f"Edit render failed {doc_type}")
+                await db.commit()
+                await wait.delete()
+                await message.answer(f"⚠️ Render failed after edit (no credit deducted): {exc}")
+                return
+
+            await consume_wallet_credit_db(db, user_id, f"{doc_type}_edits")
+            await save_document_draft(db, user_id, doc_type, edited_doc, extra=extra)
+            update_working_state(mem, step="ready_to_render", turn_summary=f"Edited {doc_type}")
+            await db.commit()
             await wait.delete()
             await message.answer_document(BufferedInputFile(out_pdf.read_bytes(), filename=out_pdf.name))
             await message.answer_document(

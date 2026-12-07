@@ -168,6 +168,97 @@ async def apply_cv_improvements(
     return bank, patch.changes_made
 
 
+def _build_deterministic_cv(bank: VerifiedFactBank, contact: str) -> FullAcademicCV:
+    """Build a complete deterministic FullAcademicCV from all VerifiedFactBank slices (used offline or on timeout)."""
+    sections: list[CVSection] = []
+    if bank.education:
+        sections.append(
+            CVSection(
+                title="Education",
+                entries=[
+                    CVEntry(
+                        heading=e.university or "University",
+                        subheading=" | ".join(p for p in [f"{e.degree} {e.major}".strip(), e.end_date] if p),
+                        bullets=[
+                            b
+                            for b in [
+                                f"GPA: {e.gpa}/{e.scale}" if e.gpa else "",
+                                f"Thesis: {e.thesis_title}" if e.thesis_title else "",
+                            ]
+                            if b
+                        ],
+                    )
+                    for e in bank.education
+                ],
+            )
+        )
+    exp_items = [*bank.research_experience, *bank.work_experience]
+    if exp_items:
+        sections.append(
+            CVSection(
+                title="Research & Engineering Experience",
+                entries=[
+                    CVEntry(
+                        heading=" — ".join(p for p in [w.role, w.organization] if p) or "Experience",
+                        subheading=f"{w.start_date} - {w.end_date}".strip(" -"),
+                        bullets=list(w.bullets or []),
+                    )
+                    for w in exp_items
+                ],
+            )
+        )
+    if bank.projects:
+        sections.append(
+            CVSection(
+                title="Projects & Technical Work",
+                entries=[
+                    CVEntry(
+                        heading=p.title,
+                        subheading=", ".join(p.stack) if p.stack else "",
+                        bullets=[b for b in [p.verified_outcome, p.url] if b],
+                    )
+                    for p in bank.projects
+                ],
+            )
+        )
+    if bank.ta_experience.has_ta and bank.ta_experience.entries:
+        sections.append(
+            CVSection(
+                title="Teaching Assistantship",
+                entries=[
+                    CVEntry(
+                        heading=e.get("course", "Teaching Assistant"),
+                        subheading=" | ".join(p for p in [e.get("term", ""), e.get("professor", "")] if p),
+                        bullets=[e["duties"]] if e.get("duties") else [],
+                    )
+                    for e in bank.ta_experience.entries
+                ],
+            )
+        )
+    if bank.volunteer_work.has_volunteer and bank.volunteer_work.entries:
+        sections.append(
+            CVSection(
+                title="Volunteer & Leadership",
+                entries=[
+                    CVEntry(
+                        heading=v.get("org", "Volunteer"),
+                        subheading=" | ".join(p for p in [v.get("role", ""), v.get("dates", "")] if p),
+                        bullets=[v["summary"]] if v.get("summary") else [],
+                    )
+                    for v in bank.volunteer_work.entries
+                ],
+            )
+        )
+    if bank.skills or bank.languages:
+        skill_bullets = []
+        if bank.skills:
+            skill_bullets.append(f"Technical Skills: {', '.join(bank.skills)}")
+        if bank.languages:
+            skill_bullets.append(f"Languages: {', '.join(bank.languages)}")
+        sections.append(CVSection(title="Skills & Languages", entries=[CVEntry(heading="Core Competencies", bullets=skill_bullets)]))
+    return FullAcademicCV(name=bank.identity.full_name or "Applicant", contact=contact, sections=sections)
+
+
 async def generate_structured_cv_layout(
     bank: VerifiedFactBank,
     user_id: str,
@@ -189,78 +280,7 @@ async def generate_structured_cv_layout(
         if x
     )
     if not (settings.openai_api_key or settings.gemini_api_key):
-        sections: list[CVSection] = []
-        if bank.education:
-            sections.append(
-                CVSection(
-                    title="Education",
-                    entries=[
-                        CVEntry(
-                            heading=e.university or "University",
-                            subheading=" | ".join(p for p in [f"{e.degree} {e.major}".strip(), e.end_date] if p),
-                            bullets=[
-                                b
-                                for b in [
-                                    f"GPA: {e.gpa}/{e.scale}" if e.gpa else "",
-                                    f"Thesis: {e.thesis_title}" if e.thesis_title else "",
-                                ]
-                                if b
-                            ],
-                        )
-                        for e in bank.education
-                    ],
-                )
-            )
-        if bank.projects:
-            sections.append(
-                CVSection(
-                    title="Projects & Experience",
-                    entries=[
-                        CVEntry(
-                            heading=p.title,
-                            subheading=", ".join(p.stack) if p.stack else "",
-                            bullets=[b for b in [p.verified_outcome, p.url] if b],
-                        )
-                        for p in bank.projects
-                    ],
-                )
-            )
-        if bank.ta_experience.has_ta and bank.ta_experience.entries:
-            sections.append(
-                CVSection(
-                    title="Teaching Assistantship",
-                    entries=[
-                        CVEntry(
-                            heading=e.get("course", "Teaching Assistant"),
-                            subheading=" | ".join(p for p in [e.get("term", ""), e.get("professor", "")] if p),
-                            bullets=[e["duties"]] if e.get("duties") else [],
-                        )
-                        for e in bank.ta_experience.entries
-                    ],
-                )
-            )
-        if bank.volunteer_work.has_volunteer and bank.volunteer_work.entries:
-            sections.append(
-                CVSection(
-                    title="Volunteer & Leadership",
-                    entries=[
-                        CVEntry(
-                            heading=v.get("org", "Volunteer"),
-                            subheading=" | ".join(p for p in [v.get("role", ""), v.get("dates", "")] if p),
-                            bullets=[v["summary"]] if v.get("summary") else [],
-                        )
-                        for v in bank.volunteer_work.entries
-                    ],
-                )
-            )
-        if bank.skills or bank.languages:
-            skill_bullets = []
-            if bank.skills:
-                skill_bullets.append(f"Technical Skills: {', '.join(bank.skills)}")
-            if bank.languages:
-                skill_bullets.append(f"Languages: {', '.join(bank.languages)}")
-            sections.append(CVSection(title="Skills & Languages", entries=[CVEntry(heading="Core Competencies", bullets=skill_bullets)]))
-        return FullAcademicCV(name=bank.identity.full_name or "Applicant", contact=contact, sections=sections)
+        return _build_deterministic_cv(bank, contact)
 
     model_name = settings.llm_reasoning_model if settings.openai_api_key else settings.llm_default_model
     cost_tracker.check_budget(user_id)
@@ -293,16 +313,7 @@ async def generate_structured_cv_layout(
         cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)
         cv_draft = res.output
     except Exception:
-        return FullAcademicCV(
-            name=bank.identity.full_name or "Applicant",
-            contact=contact,
-            sections=[
-                CVSection(
-                    title="Education",
-                    entries=[CVEntry(heading=e.university or "University", subheading=f"{e.degree} {e.major}".strip(), bullets=[f"GPA: {e.gpa}/{e.scale}"] if e.gpa else []) for e in bank.education],
-                )
-            ],
-        )
+        return _build_deterministic_cv(bank, contact)
 
     # Chain 2: Humanizer/Sepia & bullet-crispness polish pass
     try:
@@ -339,14 +350,15 @@ async def apply_user_doc_edit(
     user_instruction: str,
     user_id: str,
     doc_type: str = "sop",
-) -> dict:
-    """Apply a user's free-text edit instruction to a CV, SOP, or Recommendation Letter dict."""
+) -> tuple[dict, bool]:
+    """Apply a user's free-text edit instruction to a CV, SOP, or Recommendation Letter dict.
+
+    Returns (updated_doc_dict, changed) so callers never charge credits when an edit fails or makes no change.
+    """
     updated = dict(doc_dict)
     instr = (user_instruction or "").strip()
-    if not instr:
-        return updated
-    if not (settings.openai_api_key or settings.gemini_api_key):
-        return updated
+    if not instr or not (settings.openai_api_key or settings.gemini_api_key):
+        return updated, False
 
     try:
         cost_tracker.check_budget(user_id)
@@ -366,7 +378,10 @@ async def apply_user_doc_edit(
             )
             u = res.usage
             cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
-            return res.output.model_dump() if res.output and res.output.sections else updated
+            if res.output and res.output.sections:
+                new_dict = res.output.model_dump()
+                return new_dict, new_dict != doc_dict
+            return updated, False
 
         agent = Agent(
             settings.llm_default_model,
@@ -383,9 +398,10 @@ async def apply_user_doc_edit(
         )
         u = res.usage
         cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
-        if res.output and res.output.sections:
+        if res.output and res.output.sections and res.output.sections != doc_dict.get("sections"):
             updated["sections"] = res.output.sections
             updated["section_order"] = list(res.output.sections.keys())
+            return updated, True
     except Exception:
         pass
-    return updated
+    return updated, False

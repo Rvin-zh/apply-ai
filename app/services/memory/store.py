@@ -1,10 +1,11 @@
 import json
 from typing import Any
+import uuid
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import UserMemory
+from app.db.models import UserDocumentDraft, UserMemory
 from app.schemas.facts import VerifiedFactBank
 
 MAX_TURN_SUMMARIES = 3
@@ -38,13 +39,53 @@ def update_working_state(
 
 
 def upsert_fact_slice(mem: UserMemory, slice_name: str, data: Any) -> VerifiedFactBank:
-    """Upsert a single slice of VerifiedFactBank in place without appending duplicate history."""
-    bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+    """Upsert a single slice of VerifiedFactBank in place without dropping unrelated metadata."""
+    raw = dict(mem.fact_bank or {})
+    preserved = {k: v for k, v in raw.items() if k.startswith("_")}
+    bank = VerifiedFactBank.model_validate(raw)
     if not hasattr(bank, slice_name):
         raise ValueError(f"Unknown fact_bank slice: {slice_name}")
     setattr(bank, slice_name, data)
-    mem.fact_bank = bank.model_dump()
+    dumped = bank.model_dump()
+    dumped.update(preserved)
+    mem.fact_bank = dumped
     return bank
+
+
+async def save_document_draft(
+    db: AsyncSession,
+    user_id: str,
+    doc_type: str,
+    doc_dict: dict,
+    extra: dict | None = None,
+) -> UserDocumentDraft:
+    """Persist a generated document draft or suggestion independently of VerifiedFactBank."""
+    draft = UserDocumentDraft(
+        id=str(uuid.uuid4()),
+        user_id=user_id,
+        doc_type=doc_type,
+        doc_dict=dict(doc_dict),
+        extra=dict(extra or {}),
+    )
+    db.add(draft)
+    await db.flush()
+    return draft
+
+
+async def get_latest_document_draft(
+    db: AsyncSession,
+    user_id: str,
+    doc_type: str,
+) -> UserDocumentDraft | None:
+    """Fetch the most recent saved document draft of doc_type for a user."""
+    return (
+        await db.execute(
+            select(UserDocumentDraft)
+            .where(UserDocumentDraft.user_id == user_id, UserDocumentDraft.doc_type == doc_type)
+            .order_by(UserDocumentDraft.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
 
 
 def add_user_rule(mem: UserMemory, rule: str) -> list[str]:

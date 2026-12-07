@@ -98,3 +98,26 @@ class PaymentOrder(Base):
     receipt_note: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class UserWallet(Base):
+    """Independent per-user credit wallet (never wiped when fact_bank is updated or replaced)."""
+
+    __tablename__ = "user_wallets"
+
+    user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    credits: Mapped[dict] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class UserDocumentDraft(Base):
+    """Saved generated document & edit/suggestion state stored independently of VerifiedFactBank."""
+
+    __tablename__ = "user_document_drafts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), index=True)
+    doc_type: Mapped[str] = mapped_column(String(24), index=True)  # cv | sop | rec | ai_suggest
+    doc_dict: Mapped[dict] = mapped_column(JSON, default=dict)
+    extra: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

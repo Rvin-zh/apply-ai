@@ -434,3 +434,134 @@ async def test_channel_membership_gate() -> None:
     kb = channel_join_keyboard("fa")
     assert kb.inline_keyboard[0][0].url == "https://t.me/applify_news"
     assert kb.inline_keyboard[1][0].callback_data == "channel:verify"
+
+
+@pytest.mark.asyncio
+async def test_wallet_and_saved_docs_survive_fact_updates_and_cv_reupload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.core.config import settings
+    from app.db.session import async_session_factory, init_db
+    from app.schemas.facts import SOPInputs, VerifiedFactBank
+    from app.services.memory.store import (
+        get_latest_document_draft,
+        get_or_create_memory,
+        save_document_draft,
+        upsert_fact_slice,
+    )
+    from app.services.payments.card_to_card import consume_wallet_credit_db, get_wallet_db, grant_plan_credits_db
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    await init_db()
+
+    uid = "u_persist_1"
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, uid)
+        await grant_plan_credits_db(db, uid, "pro")
+        await save_document_draft(
+            db,
+            uid,
+            "cv",
+            {"full_name": "Sara Alavi", "sections": [{"heading": "Education", "items": [{"title": "BSc CS"}]}]},
+            extra={"stem": "Sara_Alavi", "page_sz": "a4", "tgt_pages": 1},
+        )
+        await db.commit()
+
+        # Routine SOP slice update must not disturb wallet or saved CV draft
+        upsert_fact_slice(mem, "sop_inputs", SOPInputs(core_question="Distributed ML systems"))
+        await db.commit()
+
+        # Full CV re-upload replacing mem.fact_bank must also preserve UserWallet and UserDocumentDraft
+        mem.fact_bank = VerifiedFactBank().model_dump()
+        await db.commit()
+
+        w = await get_wallet_db(db, uid)
+        assert w == {"cv": 1, "cv_edits": 3, "sop": 1, "sop_edits": 3, "rec": 2, "rec_edits": 3}
+        draft = await get_latest_document_draft(db, uid, "cv")
+        assert draft is not None
+        assert draft.doc_dict["full_name"] == "Sara Alavi"
+        assert await consume_wallet_credit_db(db, uid, "cv_edits") is True
+        w_after = await get_wallet_db(db, uid)
+        assert w_after["cv_edits"] == 2
+
+
+@pytest.mark.asyncio
+async def test_new_sop_resets_previous_sop_inputs_and_edit_failure_does_not_charge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from app.bot.bot import cb_start_sop
+    from app.core.config import settings
+    from app.db.session import async_session_factory, init_db
+    from app.schemas.facts import EducationEntry, ProjectEntry, SOPInputs, VerifiedFactBank
+    from app.services.cv.enhancer import _build_deterministic_cv, apply_user_doc_edit
+    from app.services.memory.store import get_or_create_memory, upsert_fact_slice
+    from app.services.payments.card_to_card import get_wallet_db, grant_plan_credits_db
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    await init_db()
+
+    uid = "u_sop_reset_1"
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, uid)
+        bank = VerifiedFactBank(
+            education=[EducationEntry(degree="BSc CS", university="Sharif University")],
+            projects=[ProjectEntry(title="RAG Pipeline", verified_outcome="Built vector index and evaluation harness.")],
+            skills=["Python", "PyTorch"],
+            sop_inputs=SOPInputs(core_question="Old University Q", selected_courses_labs=["Old Prof Lab"]),
+        )
+        mem.fact_bank = bank.model_dump()
+        await grant_plan_credits_db(db, uid, "cv_edits")
+        await db.commit()
+
+    class _FakeMsg:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def answer(self, text: str, reply_markup=None):
+            _ = reply_markup
+            self.sent.append(text)
+
+    class _FakeCallback:
+        def __init__(self, user_id: str) -> None:
+            self.from_user = SimpleNamespace(id=int(user_id) if user_id.isdigit() else 999001)
+            self.data = "flow:sop"
+            self.message = _FakeMsg()
+
+        async def answer(self, *args, **kwargs) -> None:
+            return None
+
+    cb = _FakeCallback("999001")
+    async with async_session_factory() as db:
+        mem2 = await get_or_create_memory(db, "999001")
+        mem2.fact_bank = VerifiedFactBank(
+            education=[EducationEntry(degree="BSc CS", university="Sharif University")],
+            projects=[ProjectEntry(title="RAG Pipeline", verified_outcome="Built vector index and evaluation harness.")],
+            skills=["Python", "PyTorch"],
+            sop_inputs=SOPInputs(core_question="Old University Q", selected_courses_labs=["Old Prof Lab"]),
+        ).model_dump()
+        await grant_plan_credits_db(db, "999001", "cv_edits")
+        await db.commit()
+
+    await cb_start_sop(cb)  # type: ignore[arg-type]
+
+    async with async_session_factory() as db:
+        mem_after = await get_or_create_memory(db, "999001")
+        bank_after = VerifiedFactBank.model_validate(mem_after.fact_bank or {})
+        assert bank_after.sop_inputs.core_question == ""
+        assert bank_after.sop_inputs.selected_courses_labs == []
+        # Edit failure / offline mode returns changed=False and keeps wallet credits intact
+        edited_doc, changed = await apply_user_doc_edit({"full_name": "Test"}, "Change title", user_id="999001", doc_type="cv")
+        assert changed is False
+        assert edited_doc == {"full_name": "Test"}
+        assert (await get_wallet_db(db, "999001"))["cv_edits"] == 3
+
+        # Deterministic CV fallback preserves Education, Projects, and Skills
+        det_cv = _build_deterministic_cv(bank_after, "test@example.com")
+        titles = [s.title for s in det_cv.sections]
+        assert "Education" in titles
+        assert "Projects & Technical Work" in titles
+        assert "Skills & Languages" in titles
+
