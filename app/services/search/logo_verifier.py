@@ -236,7 +236,7 @@ async def fetch_and_verify_university_header(
                         for prop in ("P154", "P94"):
                             for cl in claims.get(prop, []):
                                 fname = (cl.get("mainsnak") or {}).get("datavalue", {}).get("value")
-                                if isinstance(fname, str) and fname and not fname.lower().endswith(".svg"):
+                                if isinstance(fname, str) and fname:
                                     candidates.append(f"https://commons.wikimedia.org/wiki/Special:FilePath/{quote(fname)}?width=320")
                         raw_links = ent.get("sitelinks") or {}
                         for key, sl in raw_links.items():
@@ -255,7 +255,7 @@ async def fetch_and_verify_university_header(
                                 candidates.append(c_url)
 
                 # Priority 3: Wikipedia prop=images filtered strictly to logo/seal/emblem filenames
-                if not candidates:
+                if len(candidates) < 4:
                     for wlang, wtitle in sitelinks[:3]:
                         wiki = await _safe_get(
                             client,
@@ -287,13 +287,24 @@ async def fetch_and_verify_university_header(
                                     if u and not u.lower().endswith(".svg") and u not in candidates:
                                         candidates.append(u)
 
-                for cand_url in candidates[:6]:
+                for cand_url in candidates[:8]:
                     img_resp = await _safe_get(client, cand_url, headers=_UA)
-                    if img_resp and img_resp.status_code == 200 and verify_image_bytes(img_resp.content):
+                    if not img_resp or img_resp.status_code != 200:
+                        continue
+                    raw_bytes = img_resp.content
+                    if b"<svg" in raw_bytes[:300].lower():
+                        try:
+                            import pymupdf
+                            sdoc = pymupdf.open(stream=raw_bytes, filetype="svg")
+                            spix = sdoc[0].get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=True)
+                            raw_bytes = spix.tobytes("png")
+                        except Exception:
+                            continue
+                    if verify_image_bytes(raw_bytes):
                         try:
                             settings.logos_dir.mkdir(parents=True, exist_ok=True)
                             out_path: Path = settings.logos_dir / f"{uni_slug}.png"
-                            with Image.open(io.BytesIO(img_resp.content)) as im:
+                            with Image.open(io.BytesIO(raw_bytes)) as im:
                                 rgba = im.convert("RGBA")
                                 rgba.thumbnail((320, 320), Image.Resampling.LANCZOS)
                                 rgba.save(out_path, format="PNG", optimize=True)
