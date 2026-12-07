@@ -249,6 +249,20 @@ def _build_deterministic_cv(bank: VerifiedFactBank, contact: str) -> FullAcademi
                 ],
             )
         )
+    if bank.publications:
+        sections.append(
+            CVSection(
+                title="Publications",
+                entries=[CVEntry(heading="Publications & Technical Reports", bullets=list(bank.publications))],
+            )
+        )
+    if bank.awards:
+        sections.append(
+            CVSection(
+                title="Honors & Awards",
+                entries=[CVEntry(heading="Awards & Distinctions", bullets=list(bank.awards))],
+            )
+        )
     if bank.skills or bank.languages:
         skill_bullets = []
         if bank.skills:

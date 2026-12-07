@@ -361,16 +361,19 @@ def render_document_docx(doc_dict: dict, out_docx: Path) -> Path:
         p_sal.paragraph_format.space_after = Pt(6)
 
     for key in section_order:
-        for para in sections.get(key, []):
-            text = str(para).strip()
-            if not text:
-                continue
-            p_body = doc.add_paragraph()
-            p_body.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-            p_body.paragraph_format.space_after = Pt(6)
-            r_body = p_body.add_run(text)
-            r_body.font.name = "Calibri"
-            r_body.font.size = Pt(10.5)
+        raw_sec = sections.get(key, [])
+        if isinstance(raw_sec, str):
+            text = raw_sec.strip()
+        else:
+            text = " ".join(str(s).strip() for s in raw_sec if str(s).strip())
+        if not text:
+            continue
+        p_body = doc.add_paragraph()
+        p_body.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+        p_body.paragraph_format.space_after = Pt(6)
+        r_body = p_body.add_run(text)
+        r_body.font.name = "Calibri"
+        r_body.font.size = Pt(10.5)
 
     if meta.get("signoff"):
         p_so = doc.add_paragraph(meta["signoff"])
@@ -385,3 +388,40 @@ def render_document_docx(doc_dict: dict, out_docx: Path) -> Path:
 
     doc.save(str(out_docx))
     return out_docx
+
+
+def verify_docx_pdf_parity(
+    docx_path: Path,
+    pdf_path: Path,
+    required_strings: list[str] | None = None,
+) -> tuple[bool, list[str]]:
+    """Read back both finished DOCX and PDF files and verify both are non-empty and contain required strings."""
+    from pypdf import PdfReader
+
+    d = Document(str(docx_path))
+    docx_chunks = [p.text for p in d.paragraphs if p.text.strip()]
+    for tbl in d.tables:
+        for row in tbl.rows:
+            for cell in row.cells:
+                if cell.text.strip():
+                    docx_chunks.append(cell.text)
+    docx_text = "\n".join(docx_chunks).lower()
+
+    reader = PdfReader(str(pdf_path))
+    pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages).lower()
+
+    missing: list[str] = []
+    if not docx_text.strip():
+        missing.append("docx_empty")
+    if not pdf_text.strip():
+        missing.append("pdf_empty")
+    for req in required_strings or []:
+        clean = (req or "").strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if low not in docx_text:
+            missing.append(f"docx_missing:{clean}")
+        if low not in pdf_text:
+            missing.append(f"pdf_missing:{clean}")
+    return len(missing) == 0, missing

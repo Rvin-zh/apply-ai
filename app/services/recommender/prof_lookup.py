@@ -205,7 +205,7 @@ async def validate_professor_email(
         cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
         return bool(res.output.is_valid)
     except Exception:
-        return True
+        return False
 
 
 async def lookup_professor_candidates(
@@ -281,11 +281,22 @@ async def lookup_professor_candidates(
             u = res.usage
             cost_tracker.record_usage(user_id, settings.llm_default_model, u.input_tokens or 0, u.output_tokens or 0)
             cands = [c for c in res.output.candidates if c.full_name_en.strip()]
-            best_hit_email = _pick_best_email_from_hits(hits, uni_domain=uni_domain)
-            snippet_ctx = "\n".join(f"{h.title} | {h.snippet}" for h in hits[:4])
             for c in cands:
-                if best_hit_email and ("." in best_hit_email.split("@", 1)[0] or not _is_personal_faculty_email(c.email, uni_domain=uni_domain)):
-                    c.email = best_hit_email
+                name_tokens = [
+                    t.lower()
+                    for t in re.findall(r"[A-Za-z]{3,}", c.full_name_en)
+                    if t.lower() not in {"dr", "prof", "professor"}
+                ]
+                cand_hits = [
+                    h
+                    for h in hits
+                    if (c.source_url and h.url == c.source_url)
+                    or (name_tokens and any(tok in f"{h.title} {h.snippet} {h.url}".lower() for tok in name_tokens))
+                ]
+                cand_ctx = "\n".join(f"{h.title} | {h.snippet}" for h in cand_hits[:4]) or c.source_url
+                cand_hit_email = _pick_best_email_from_hits(cand_hits, uni_domain=uni_domain) if cand_hits else ""
+                if cand_hit_email and ("." in cand_hit_email.split("@", 1)[0] or not _is_personal_faculty_email(c.email, uni_domain=uni_domain)):
+                    c.email = cand_hit_email
                 elif not _is_personal_faculty_email(c.email, uni_domain=uni_domain):
                     c.email = _extract_email_from_text_or_url("", c.source_url, uni_domain)
                 if (not c.email or "." not in c.email.split("@", 1)[0]) and c.source_url:
@@ -294,7 +305,7 @@ async def lookup_professor_candidates(
                     if page_email and ("." in page_email.split("@", 1)[0] or not c.email):
                         c.email = page_email
                 if c.email and not await validate_professor_email(
-                    c.email, c.full_name_en, university, uni_domain=uni_domain, context_text=snippet_ctx, user_id=user_id
+                    c.email, c.full_name_en, university, uni_domain=uni_domain, context_text=cand_ctx, user_id=user_id
                 ):
                     c.email = ""
             if cands:

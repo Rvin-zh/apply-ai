@@ -55,7 +55,12 @@ from app.services.payments.card_to_card import (
 )
 from app.services.recommender.prof_lookup import find_professor_email, lookup_professor_candidates
 from app.services.recommender.service import generate_recommendation_document
-from app.services.rendering.docx_renderer import render_academic_cv_docx, render_document_docx, render_recommendation_docx
+from app.services.rendering.docx_renderer import (
+    render_academic_cv_docx,
+    render_document_docx,
+    render_recommendation_docx,
+    verify_docx_pdf_parity,
+)
 from app.services.rendering.pdf_renderer import render_academic_cv_pdf, render_document_pdf
 from app.services.search.logo_verifier import fetch_and_verify_university_header
 from app.services.search.program_finder import discover_relevant_programmes
@@ -694,7 +699,7 @@ async def cmd_improve(message: Message) -> None:
             msg = "📄 ابتدا رزومه خود را آپلود کنید یا بسازید:" if lang == "fa" else "📄 Please upload or build your CV first:"
             await message.answer(msg, reply_markup=has_cv_keyboard(lang))
             return
-        personalized = list(mem.pending_fields or [])[:3]
+        personalized = [_humanize_gap_question(q, lang) for q in (mem.pending_fields or [])[:3]]
         if not personalized:
             personalized = (
                 [
@@ -1069,6 +1074,28 @@ async def cb_skip_gaps(callback: CallbackQuery) -> None:
         await _send_score_card(db, mem, callback.message, edit=True)
 
 
+def _humanize_gap_question(item: str, lang: str) -> str:
+    """Translate internal gap identifiers into concrete applicant-facing questions."""
+    mapping_fa = {
+        "gpa_and_rank": "معدل کل (GPA) و رتبه یا جایگاه شما در دوره کارشناسی چیست و چند دانشجو در ورودی شما بودند؟",
+        "public_links": "آدرس گیت‌هاب، لینکدین یا گوگل اسکالر شما چیست؟ (در صورت نداشتن، «ندارم» بنویسید)",
+        "ask_ta": "آیا سابقه دستیار آموزشی (TA) داشته‌اید؟ نام درس، ترم و استاد را بنویسید.",
+        "ask_volunteer": "آیا فعالیت داوطلبانه، انجمن علمی یا منتورشیپ داشته‌اید؟ جزئیات را بنویسید.",
+        "projects": "در قوی‌ترین پروژه یا پایان‌نامه خود دقیقاً چه چیزی ساختید و نتیجه یا متریک آن چه بود؟",
+        "cv_layout": "آیا نکته یا دستاورد خاصی هست که بخواهید به نسخه نهایی رزومه اضافه شود؟",
+    }
+    mapping_en = {
+        "gpa_and_rank": "What was your cumulative GPA, grading scale, and approximate rank/cohort size?",
+        "public_links": "What are your GitHub, LinkedIn, or Google Scholar links? (or reply 'none')",
+        "ask_ta": "Have you served as a Teaching Assistant? Share the course, term, and instructor.",
+        "ask_volunteer": "Any volunteer, club, or mentoring experience you want included in your CV?",
+        "projects": "In your strongest project or thesis, what did you personally build and what was the outcome?",
+        "cv_layout": "Any additional detail or metric you want highlighted in your optimized CV?",
+    }
+    key = (item or "").strip()
+    return mapping_fa.get(key, key) if lang == "fa" else mapping_en.get(key, key)
+
+
 async def _ask_next_improve_question(db: AsyncSession, mem: UserMemory, target_msg: Message, edit: bool = False) -> None:
     lang = mem.lang
     qs = list(mem.pending_fields or [])
@@ -1080,7 +1107,7 @@ async def _ask_next_improve_question(db: AsyncSession, mem: UserMemory, target_m
                 break
         total = max(total, len(qs))
         idx = total - len(qs) + 1
-        q = qs[0]
+        q = _humanize_gap_question(qs[0], lang)
         text = t("ask_improve_cv", lang, idx=idx, total=total, question=q)
         update_working_state(mem, step="awaiting_cv_improvements")
         await db.commit()
@@ -1104,7 +1131,7 @@ async def cb_improve_cv(callback: CallbackQuery) -> None:
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
         lang = mem.lang
-        personalized = list(mem.pending_fields or [])[:3]
+        personalized = [_humanize_gap_question(q, lang) for q in (mem.pending_fields or [])[:3]]
         if not personalized:
             personalized = (
                 [
@@ -1292,7 +1319,12 @@ async def cb_improve_done(callback: CallbackQuery) -> None:
             else "⏳ Optimizing CV & recalculating score, please wait until it finishes and do not send messages..."
         )
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
-        all_notes = "\n".join(line for line in bank.raw_cv_text.splitlines() if line.startswith("[Q]:") or line.startswith("[A"))
+        qa_notes = "\n\n".join(
+            f"[Q]: {item.get('q', '')}\n[A]: {item.get('a', '')}" for item in bank.improvement_qa if item.get("a")
+        )
+        all_notes = qa_notes or "\n".join(
+            line for line in bank.raw_cv_text.splitlines() if line.startswith("[Q]:") or line.startswith("[A")
+        )
         changes_made: list[str] = []
         if all_notes:
             try:
@@ -1432,9 +1464,13 @@ async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, use
             "publications",
             "awards",
             "skills",
+            "languages",
+            "improvement_qa",
             "sop_inputs",
         ],
     )
+    if bank.raw_cv_text:
+        ctx += f"\nRAW_CV_EXCERPT:\n{bank.raw_cv_text[:2500]}"
     if mem.target_university:
         cache_key = make_cache_key(mem.target_country or "", mem.target_university, mem.target_degrees or [])
         uk = (await db.execute(select(UniversityKnowledge).where(UniversityKnowledge.cache_key == cache_key))).scalar_one_or_none()
@@ -1465,6 +1501,11 @@ async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, use
         out_docx = draft_dir / f"SOP_{stem}.docx"
         render_document_pdf(doc_dict, out_pdf)
         render_document_docx(doc_dict, out_docx)
+        ok_parity, missing_parity = verify_docx_pdf_parity(
+            out_docx, out_pdf, [applicant_name, mem.target_university or ""]
+        )
+        if not ok_parity:
+            logger.warning("sop_export_parity_mismatch user=%s missing=%s", user_id, missing_parity)
         ready_msg = (
             f"✅ Statement of Purpose ready ({stats['total_words']} words)."
             if lang == "en"
@@ -1480,7 +1521,26 @@ async def _finalize_sop(message: Message, mem: UserMemory, db: AsyncSession, use
         await status_msg.edit_text(str(exc))
     except Exception as exc:
         logger.exception("SOP generation failed")
-        await status_msg.edit_text(f"⚠️ SOP draft failed: {exc}")
+        retry_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔄 تلاش مجدد" if lang == "fa" else "🔄 Retry SOP", callback_data="sop:retry_finalize")]
+            ]
+        )
+        err_msg = (
+            f"⚠️ نگارش SOP با خطا یا خروجی ناقص مواجه شد. پاسخ‌های شما حفظ شده‌اند؛ می‌توانید دوباره تلاش کنید:\n<code>{html.escape(str(exc))}</code>"
+            if lang == "fa"
+            else f"⚠️ SOP generation hit an error or empty draft. Your answers are saved; please retry:\n<code>{html.escape(str(exc))}</code>"
+        )
+        await status_msg.edit_text(err_msg, reply_markup=retry_kb)
+
+
+@dp.callback_query(F.data == "sop:retry_finalize")
+async def cb_sop_retry_finalize(callback: CallbackQuery) -> None:
+    await callback.answer("⏳ Retrying...", show_alert=False)
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        await _finalize_sop(callback.message, mem, db, user_id, mem.lang)
 
 
 @dp.callback_query(F.data == "flow:sop")
@@ -1634,7 +1694,8 @@ async def cb_ai_suggest_action(callback: CallbackQuery) -> None:
         # action == "use"
         bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
         if kind == "improve":
-            bank.raw_cv_text = f"{bank.raw_cv_text[:12000]}\n[Q]: {step_tag}\n[A (confirmed)]: {proposed_text}"
+            bank.improvement_qa.append({"q": _humanize_gap_question(step_tag, lang), "a": proposed_text})
+            bank.raw_cv_text = f"{bank.raw_cv_text}\n[Q]: {step_tag}\n[A (confirmed)]: {proposed_text}".strip()
             mem.fact_bank = bank.model_dump()
             qs = list(mem.pending_fields or [])
             if qs:
@@ -2292,6 +2353,18 @@ async def cb_edit_doc(callback: CallbackQuery) -> None:
             msg = "⚠️ ابتدا این فایل را بسازید، سپس ویرایش کنید." if lang == "fa" else "⚠️ Please generate the document first before editing."
             await callback.message.answer(msg)
             return
+        w = await get_wallet_db(db, user_id)
+        if not settings.is_free_user(user_id) and w.get(f"{doc_type}_edits", 0) <= 0:
+            no_cred = (
+                "💳 اعتبار ویرایش شما برای این سند کافی نیست. لطفاً ابتدا از کیف پول بسته ویرایش تهیه کنید:"
+                if lang == "fa"
+                else "💳 You have 0 edit credits remaining for this document. Please top up in Wallet:"
+            )
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="💳 کیف پول و تعرفه‌ها" if lang == "fa" else "💳 Open Wallet", callback_data="flow:wallet")]]
+            )
+            await callback.message.answer(no_cred, reply_markup=kb)
+            return
         update_working_state(mem, step=f"awaiting_doc_edit:{doc_type}")
         await db.commit()
     prompt = (
@@ -2465,6 +2538,20 @@ async def handle_text_step(message: Message, bot: Bot | None = None) -> None:
                 await db.commit()
                 await message.answer("⚠️ فایل قبلی پیدا نشد." if lang == "fa" else "⚠️ Previous document not found.")
                 return
+            w = await get_wallet_db(db, user_id)
+            if not settings.is_free_user(user_id) and w.get(f"{doc_type}_edits", 0) <= 0:
+                update_working_state(mem, step="ready_to_render")
+                await db.commit()
+                no_cred = (
+                    "💳 اعتبار ویرایش شما برای این سند به پایان رسیده است."
+                    if lang == "fa"
+                    else "💳 You have 0 edit credits left for this document."
+                )
+                kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="💳 کیف پول" if lang == "fa" else "💳 Open Wallet", callback_data="flow:wallet")]]
+                )
+                await message.answer(no_cred, reply_markup=kb)
+                return
             wait = await message.answer(
                 "✏️ در حال اعمال ویرایش... لطفاً تا پایان تولید صبر کنید و در این مدت پیامی ارسال نکنید."
                 if lang == "fa"
@@ -2518,7 +2605,8 @@ async def handle_text_step(message: Message, bot: Bot | None = None) -> None:
                 await message.answer(f"⚠️ Render failed after edit (no credit deducted): {exc}")
                 return
 
-            await consume_wallet_credit_db(db, user_id, f"{doc_type}_edits")
+            if not settings.is_free_user(user_id):
+                await consume_wallet_credit_db(db, user_id, f"{doc_type}_edits")
             await save_document_draft(db, user_id, doc_type, edited_doc, extra=extra)
             update_working_state(mem, step="ready_to_render", turn_summary=f"Edited {doc_type}")
             await db.commit()
@@ -2691,10 +2779,11 @@ async def handle_text_step(message: Message, bot: Bot | None = None) -> None:
         if step in {"awaiting_cv_improvements", "awaiting_cv_extra"}:
             bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
             qs = list(mem.pending_fields or [])
-            current_q = qs[0] if qs else "Additional info"
+            current_q = _humanize_gap_question(qs[0], lang) if qs else "Additional info"
 
             if not val.is_negative_skip:
-                bank.raw_cv_text = f"{bank.raw_cv_text[:6500]}\n[Q]: {current_q}\n[A]: {val.cleaned_value}"
+                bank.improvement_qa.append({"q": current_q, "a": val.cleaned_value})
+                bank.raw_cv_text = f"{bank.raw_cv_text}\n[Q]: {current_q}\n[A]: {val.cleaned_value}".strip()
                 mem.fact_bank = bank.model_dump()
 
             if step == "awaiting_cv_extra":
@@ -2703,7 +2792,12 @@ async def handle_text_step(message: Message, bot: Bot | None = None) -> None:
                     if lang == "fa"
                     else "⏳ Optimizing CV & recalculating score, please wait until it finishes and do not send messages..."
                 )
-                all_notes = "\n".join(line for line in bank.raw_cv_text.splitlines() if line.startswith("[Q]:") or line.startswith("[A"))
+                qa_notes = "\n\n".join(
+                    f"[Q]: {item.get('q', '')}\n[A]: {item.get('a', '')}" for item in bank.improvement_qa if item.get("a")
+                )
+                all_notes = qa_notes or "\n".join(
+                    line for line in bank.raw_cv_text.splitlines() if line.startswith("[Q]:") or line.startswith("[A")
+                )
                 uni_reqs = await _get_uni_cv_requirements(db, mem)
                 bank, changes_made = await apply_cv_improvements(
                     bank,

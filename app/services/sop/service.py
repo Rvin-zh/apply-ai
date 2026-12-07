@@ -79,14 +79,20 @@ async def generate_sop_document(
     u = res.usage
     cost_tracker.record_usage(user_id, model_name, u.input_tokens or 0, u.output_tokens or 0)
 
-    # Polish pass if any flags, flat_runs, or short length remain
+    # Polish pass if empty, flags, flat_runs, or short length remain
     st = editor.stats()
-    if not st.is_clean or st.total_words < 440:
+    if st.total_words == 0 or not any(editor.sections.values()) or not st.is_clean or st.total_words < 440:
         try:
             cost_tracker.check_budget(user_id)
+            empty_notice = (
+                "CRITICAL: The document body is currently EMPTY (`0` words). You MUST call `add_paragraph` for `p1` through `p5` grounded in the applicant evidence below BEFORE calling `edit_sentence`.\n"
+                if st.total_words == 0 or not any(editor.sections.values())
+                else ""
+            )
             polish_res = await agent.run(
-                f"Call `get_document()` and `get_stats()`. Current stats: words={st.total_words}, flat_runs={st.flat_runs}, flags={st.flags}, is_clean={st.is_clean}. "
-                f"Use `edit_sentence` (and `add_sentence` if under 460 words) until `get_stats()` reports `is_clean=True` and ~480-550 words.",
+                f"{empty_notice}Call `get_document()` and `get_stats()`. Current stats: words={st.total_words}, flat_runs={st.flat_runs}, flags={st.flags}, is_clean={st.is_clean}. "
+                f"Use `edit_sentence` (and `add_sentence` / `add_paragraph` if under 460 words) while strictly preserving applicant names, academic ranks, numbers, and programme titles.\n"
+                f"APPLICANT EVIDENCE (ground every factual claim here):\n{prompt_context[:3500]}",
                 deps=editor,
             )
             u2 = polish_res.usage
@@ -94,6 +100,9 @@ async def generate_sop_document(
             st = editor.stats()
         except Exception:
             pass
+
+    if st.total_words < 50 or not any(editor.sections.values()):
+        raise RuntimeError("SOP generation produced an empty or incomplete body; please retry.")
 
     stats = {
         "total_words": st.total_words,

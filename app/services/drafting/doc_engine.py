@@ -81,7 +81,13 @@ class DocStats:
 
     @property
     def is_clean(self) -> bool:
-        return not self.flat_runs and not self.flags and self.edit_count >= self.add_count
+        return (
+            self.total_words > 0
+            and self.add_count > 0
+            and not self.flat_runs
+            and not self.flags
+            and self.edit_count >= self.add_count
+        )
 
 
 class InProcessDocEditor:
@@ -115,8 +121,8 @@ class InProcessDocEditor:
         if not ok:
             raise ValueError(err)
         old = self.sections[section][index]
-        if count_word_changes(old, s) < 2:
-            raise ValueError("edit_sentence requires changing at least 2 words.")
+        if count_word_changes(old, s) < 1:
+            raise ValueError("edit_sentence requires changing at least 1 word.")
         self.sections[section][index] = s
         self.edit_count += 1
 
@@ -203,7 +209,7 @@ def attach_doc_editor_tools(agent) -> None:
 
     @agent.tool
     def edit_sentence(ctx: RunContext[InProcessDocEditor], section: str, index: int, new_sentence: str) -> str:
-        """Edit a sentence in-place (must be a single sentence and change >= 2 words)."""
+        """Edit a sentence in-place (must be a single sentence and change >= 1 word)."""
         try:
             ctx.deps.edit_sentence(section, index, new_sentence)
             return f"Edited {section}[{index}]"

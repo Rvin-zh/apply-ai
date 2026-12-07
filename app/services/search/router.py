@@ -114,7 +114,10 @@ class OpenAlexBackend:
             title = w.get("title") or ""
             year = w.get("publication_year")
             work_summaries.append({"title": title, "year": year, "doi": w.get("doi", "")})
-            for auth in w.get("authorships", [])[:3]:
+            for auth in w.get("authorships", []):
+                insts_list = auth.get("institutions") or []
+                if not any(str((inst or {}).get("id") or "").rstrip("/").endswith(inst_id) for inst in insts_list):
+                    continue
                 author_name = (auth.get("author") or {}).get("display_name", "")
                 if author_name and author_name not in seen_names:
                     seen_names.add(author_name)

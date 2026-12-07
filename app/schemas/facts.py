@@ -95,4 +95,5 @@ class VerifiedFactBank(BaseModel):
     rec_inputs: RecommendationInputs = Field(default_factory=RecommendationInputs)
     sop_themes_summary: str = ""
     raw_cv_text: str = ""
+    improvement_qa: list[dict[str, str]] = Field(default_factory=list)
     cv_layout: Literal["eu_a4_1page", "eu_a4_2page", "us_letter_1page", "rendercv_harvard"] = "eu_a4_1page"

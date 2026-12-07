@@ -114,12 +114,13 @@ def test_doc_editor_humanizer_and_sepia_stats() -> None:
     ed = InProcessDocEditor()
     idx = ed.add_sentence("p1", "I leveraged a robust pipeline to foster innovation.")
     with pytest.raises(ValueError):
-        ed.edit_sentence("p1", idx, "I leveraged a robust pipeline to foster innovations.")  # < 2 words changed
+        ed.edit_sentence("p1", idx, "I leveraged a robust pipeline to foster innovation.")  # 0 words changed
 
+    ed.edit_sentence("p1", idx, "I leveraged a solid pipeline to foster innovation.")  # 1-word edit allowed
     ed.edit_sentence("p1", idx, "I built a retrieval pipeline and tested error rates on 400 queries.")
     st = ed.stats()
     assert st.add_count == 1
-    assert st.edit_count == 1
+    assert st.edit_count == 2
     assert st.is_clean is True
 
     # Verify banned word + contrast detection
@@ -564,4 +565,208 @@ async def test_new_sop_resets_previous_sop_inputs_and_edit_failure_does_not_char
         assert "Education" in titles
         assert "Projects & Technical Work" in titles
         assert "Skills & Languages" in titles
+
+
+@pytest.mark.asyncio
+async def test_empty_sop_body_rejected_and_doc_stats_requires_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from app.services.sop import service as sop_service
+
+    empty_ed = InProcessDocEditor()
+    assert empty_ed.stats().is_clean is False
+
+    class _NoOpAgent:
+        async def run(self, *_args, **_kwargs):
+            return SimpleNamespace(
+                output="Draft completed",
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+            )
+
+    monkeypatch.setattr(sop_service, "create_sop_agent", lambda _m=None: _NoOpAgent())
+    with pytest.raises(RuntimeError, match="empty or incomplete body"):
+        await sop_service.generate_sop_document("Applicant: Sara", {"name": "Sara"}, user_id="u_empty_sop")
+
+
+def test_cv_parser_role_bullets_inline_skills_and_fallback_work_awards() -> None:
+    from app.services.cv.enhancer import _build_deterministic_cv
+    from app.services.cv.parser import parse_cv_deterministic
+
+    raw = (
+        "Mina Karimi\n"
+        "mina@example.com\n"
+        "Work Experience\n"
+        "ML Engineer, Rayan Tech\n"
+        "- Built distributed RAG indexer\n"
+        "- Cut retrieval latency by 35%\n"
+        "Awards\n"
+        "1st Place National AI Olympiad\n"
+        "Skills: Python, PyTorch, SQL\n"
+    ).encode("utf-8")
+
+    bank, _ = parse_cv_deterministic(raw, "cv.txt")
+    assert len(bank.work_experience) == 1
+    assert bank.work_experience[0].role == "ML Engineer, Rayan Tech"
+    assert len(bank.work_experience[0].bullets) == 2
+    assert bank.skills == ["Python", "PyTorch", "SQL"]
+    assert bank.awards == ["1st Place National AI Olympiad"]
+
+    det = _build_deterministic_cv(bank, "mina@example.com")
+    titles = [s.title for s in det.sections]
+    assert "Research & Engineering Experience" in titles
+    assert "Honors & Awards" in titles
+    assert "Skills & Languages" in titles
+
+
+@pytest.mark.asyncio
+async def test_persian_cache_keys_and_economics_query_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.core.config import settings
+    from app.services.search.program_finder import _improve_programme_queries
+    from app.services.search.university_research import make_cache_key
+
+    k1 = make_cache_key("Iran", "دانشگاه تهران", ["MSc"])
+    k2 = make_cache_key("Iran", "دانشگاه کردستان", ["MSc"])
+    assert k1 != k2
+
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    _, pref_en, q1, q2 = await _improve_programme_queries("University of Tehran", "Iran", "اقتصاد", "MSc", "u_fa")
+    assert "اقتصاد" in pref_en
+    assert "اقتصاد" in q1
+    assert "artificial intelligence" not in q1.lower()
+    assert "computer science" not in q2.lower()
+
+
+def test_docx_pdf_parity_grouping_and_rec_email(tmp_path: Path) -> None:
+    from docx import Document as DocxDocument
+    from app.services.rendering.docx_renderer import render_document_docx, render_recommendation_docx, verify_docx_pdf_parity
+    from app.services.rendering.pdf_renderer import render_document_pdf
+
+    sop_doc = {
+        "metadata": {
+            "name": "Dara Moradi",
+            "contact": "dara@example.com",
+            "title": "Statement of Purpose",
+            "recipient": "Admissions Committee",
+            "salutation": "Dear Admissions Committee,",
+            "signoff": "Sincerely,",
+            "signature": "Dara Moradi",
+        },
+        "section_order": ["p1", "p2"],
+        "sections": {
+            "p1": ["Sentence one with enough words to validate body rendering.", "Sentence two in paragraph one."],
+            "p2": ["Sentence three opens paragraph two cleanly.", "Sentence four closes paragraph two."],
+        },
+    }
+    out_docx = tmp_path / "sop.docx"
+    out_pdf = tmp_path / "sop.pdf"
+    render_document_docx(sop_doc, out_docx)
+    pdf_res = render_document_pdf(sop_doc, out_pdf)
+    assert pdf_res.is_valid is True
+
+    d = DocxDocument(str(out_docx))
+    body_paras = [p.text for p in d.paragraphs if "Sentence" in p.text]
+    assert len(body_paras) == 2
+
+    ok, missing = verify_docx_pdf_parity(out_docx, out_pdf, ["Dara Moradi", "Sentence one", "Sentence four"])
+    assert ok is True, f"Unexpected missing parity items: {missing}"
+
+    rec_doc = {
+        "metadata": {
+            "uni_name": "University of Kurdistan",
+            "uni_location": "Sanandaj, Iran",
+            "uni_domain": "uok.ac.ir",
+            "name": "Dr. Sadegh Sulaimany",
+            "contact": "Associate Professor, Department of Computer Engineering",
+            "prof_email": "s.sulaimany@uok.ac.ir",
+            "title": "Letter of Recommendation for Dara Moradi",
+        },
+        "section_order": ["salutation", "p1", "closing"],
+        "sections": {
+            "salutation": ["Dear Admissions Committee,"],
+            "p1": ["Dara ranked top in my algorithms course and delivered strong research software during his undergraduate studies."],
+            "closing": ["Sincerely,"],
+        },
+    }
+    rec_docx = tmp_path / "rec.docx"
+    rec_pdf = tmp_path / "rec.pdf"
+    render_recommendation_docx(rec_doc, rec_docx)
+    render_document_pdf(rec_doc, rec_pdf)
+    ok_rec, missing_rec = verify_docx_pdf_parity(rec_docx, rec_pdf, ["Dr. Sadegh Sulaimany", "s.sulaimany@uok.ac.ir"])
+    assert ok_rec is True, f"Recommendation parity mismatch: {missing_rec}"
+
+
+@pytest.mark.asyncio
+async def test_openalex_affiliation_filter_email_fail_closed_and_gap_humanizer(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from app.bot.bot import _humanize_gap_question
+    from app.core.config import settings
+    from app.services.recommender import prof_lookup
+    from app.services.search.router import OpenAlexBackend
+
+    class _FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, params=None):
+            _ = params
+            if "institutions" in url:
+                return _FakeResp({"results": [{"id": "https://openalex.org/I123"}]})
+            return _FakeResp(
+                {
+                    "results": [
+                        {
+                            "title": "Joint Neural Retrieval Study",
+                            "publication_year": 2024,
+                            "doi": "10.1000/test",
+                            "authorships": [
+                                {"author": {"display_name": "Outside Coauthor"}, "institutions": [{"id": "https://openalex.org/I999"}]},
+                                {"author": {"display_name": "Home Professor"}, "institutions": [{"id": "https://openalex.org/I123"}]},
+                            ],
+                        }
+                    ]
+                }
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    oa = OpenAlexBackend()
+    out = await oa.search_authors_and_works("Target Uni", "retrieval", max_results=5)
+    names = [p["name"] for p in out["professors"]]
+    assert names == ["Home Professor"]
+
+    # validate_professor_email fails closed (False) when LLM call raises
+    monkeypatch.setattr(settings, "openai_api_key", "sk-test")
+
+    class _BoomAgent:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def run(self, *_args, **_kwargs):
+            raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(prof_lookup, "Agent", _BoomAgent)
+    valid = await prof_lookup.validate_professor_email("s.sulaimany@uok.ac.ir", "Sadegh Sulaimany", "UoK", "uok.ac.ir")
+    assert valid is False
+
+    # _humanize_gap_question translates internal field IDs
+    q_gpa = _humanize_gap_question("gpa_and_rank", "en")
+    q_links = _humanize_gap_question("public_links", "fa")
+    assert "GPA" in q_gpa and q_gpa != "gpa_and_rank"
+    assert "گیت‌هاب" in q_links and q_links != "public_links"
+
 

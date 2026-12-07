@@ -200,9 +200,13 @@ def _build_document_pdf_once(
 
     section_titles: dict[str, str] = doc_dict.get("section_titles", {})
     is_bulleted = bool(section_titles)
+    closing_from_section = ""
     for sec in section_order:
         items = sections.get(sec, [])
         if not items:
+            continue
+        if has_uni_letterhead and sec == "closing":
+            closing_from_section = " ".join(str(x) for x in items).strip()
             continue
         if sec in section_titles:
             story.append(Paragraph(escape(section_titles[sec].upper()), s_sec))
@@ -218,16 +222,31 @@ def _build_document_pdf_once(
     if meta.get("signoff"):
         story.append(Spacer(1, 5))
         story.append(Paragraph(escape(meta["signoff"]), s_sal))
+    elif closing_from_section:
+        story.append(Spacer(1, 5))
+        story.append(Paragraph(escape(closing_from_section), s_sal))
+
     if meta.get("signature"):
         story.append(Spacer(1, 8))
         story.append(Paragraph(f"<b>{escape(meta['signature'])}</b>", s_sal))
         if meta.get("prof_email"):
             story.append(Paragraph(escape(meta["prof_email"]), s_contact))
+    elif has_uni_letterhead and (meta.get("name") or meta.get("prof_email")):
+        story.append(Spacer(1, 6 if compact else 10))
+        story.append(Paragraph("______________________________", s_contact))
+        if meta.get("name"):
+            story.append(Paragraph(f"<b>{escape(meta['name'])}</b>", s_sal))
+        if meta.get("contact"):
+            story.append(Paragraph(escape(meta["contact"]), s_contact))
+        if meta.get("prof_email"):
+            story.append(Paragraph(escape(f"Email: {meta['prof_email']}"), s_contact))
 
     footer = f"{meta.get('name', 'Applicant')}  |  {meta.get('title', '')}".strip(" |")
     on_page = lambda c, d: _draw_page_chrome(c, d, footer_label=footer[:90])
     pdf.build(story, onFirstPage=on_page, onLaterPages=on_page)
-    return verify_pdf_ligatures(out_pdf)
+    body_words = sum(len(" ".join(str(x) for x in sections.get(s, [])).split()) for s in section_order)
+    min_words = min(20, body_words) if body_words > 0 else 1
+    return verify_pdf_ligatures(out_pdf, min_words=min_words)
 
 
 def render_document_pdf(
@@ -359,13 +378,21 @@ def render_academic_cv_pdf(
     return res
 
 
-def verify_pdf_ligatures(pdf_path: Path) -> PDFVerificationResult:
-    """Verify page count and intact ti, fi, ft, ff substrings using pypdf.PdfReader."""
+def verify_pdf_ligatures(
+    pdf_path: Path,
+    min_words: int = 1,
+    expected_phrases: list[str] | None = None,
+) -> PDFVerificationResult:
+    """Verify page count, non-empty content, expected phrases, and intact ti/fi/ft/ff substrings."""
     reader = PdfReader(str(pdf_path))
     full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
     counts = {sub: full_text.count(sub) for sub in ("ti", "fi", "ft", "ff")}
+    low = full_text.lower()
+    has_phrases = True
+    if expected_phrases:
+        has_phrases = all(p.strip().lower() in low for p in expected_phrases if p and p.strip())
     return PDFVerificationResult(
         page_count=len(reader.pages),
         ligature_counts=counts,
-        is_valid=len(reader.pages) >= 1 and len(full_text.strip()) > 0,
+        is_valid=len(reader.pages) >= 1 and len(full_text.split()) >= min_words and has_phrases,
     )

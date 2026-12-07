@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -74,9 +75,17 @@ def slugify(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "-", value.strip().lower()).strip("-")[:80] or "unknown"
 
 
+def _unicode_cache_part(value: str) -> str:
+    norm = value.strip().lower()
+    if norm.isascii():
+        return slugify(norm)
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:10]
+    return f"{slugify(norm)}-{digest}"
+
+
 def make_cache_key(country: str, university: str, degrees: list[str]) -> str:
-    deg_part = ":".join(sorted(slugify(d) for d in degrees[:2]))
-    return f"{slugify(country)}:{slugify(university)}:{deg_part}"
+    deg_part = ":".join(sorted(_unicode_cache_part(d) for d in degrees[:2]))
+    return f"{_unicode_cache_part(country)}:{_unicode_cache_part(university)}:{deg_part}"
 
 
 def _get_lock(key: str) -> asyncio.Lock:
@@ -117,8 +126,8 @@ async def research_university_profile(
         openalex = openalex or OpenAlexBackend()
 
         topic_raw = " ".join(degrees[:2])
-        topic = topic_raw if topic_raw.isascii() and topic_raw.strip() else "computer science"
-        search_focus = focus_topic.strip() if focus_topic and focus_topic.strip().isascii() else ""
+        topic = topic_raw.strip() or "computer science"
+        search_focus = focus_topic.strip()
         oa_topic = f"{topic} {search_focus}".strip() if search_focus else topic
         oa_task = openalex.search_authors_and_works(university, oa_topic, max_results=6)
         web_task = router.search(f"{university} {oa_topic} curriculum courses", max_results=6)

@@ -115,6 +115,15 @@ def parse_cv_deterministic(file_bytes: bytes, filename: str) -> tuple[VerifiedFa
     has_vol = bool(_VOLUNTEER_RE.search(text))
     vol_entries = [{"org": _clean_line(ln), "role": "", "dates": "", "summary": ""} for ln in raw_lines if _VOLUNTEER_RE.search(ln)][:3]
 
+    _SECTION_RULES = (
+        ("skills", ("skill", "مهارت", "technologies", "tools")),
+        ("languages", ("language", "زبان")),
+        ("projects", ("project", "پروژه")),
+        ("work", ("experience", "employment", "سابقه", "career")),
+        ("education", ("education", "academic", "تحصیلات")),
+        ("awards", ("competition", "award", "honor", "certificate")),
+    )
+
     skills: list[str] = []
     projects: list[ProjectEntry] = []
     work: list[WorkOrResearchEntry] = []
@@ -122,40 +131,61 @@ def parse_cv_deterministic(file_bytes: bytes, filename: str) -> tuple[VerifiedFa
     languages: list[str] = []
     section = ""
     for ln in raw_lines[1:]:
-        low = ln.lower()
         is_bullet = bool(_BULLET_PREFIX_RE.match(ln))
         cleaned = _clean_line(ln)
         if not cleaned:
             continue
+        low = cleaned.lower()
 
-        if len(cleaned) <= 45 and not is_bullet and any(k in low for k in ("skill", "مهارت", "technologies", "tools")):
-            section = "skills"
-            continue
-        if len(cleaned) <= 45 and not is_bullet and any(k in low for k in ("project", "پروژه")):
-            section = "projects"
-            continue
-        if len(cleaned) <= 45 and not is_bullet and any(k in low for k in ("experience", "employment", "سابقه", "career")):
-            section = "work"
-            continue
-        if len(cleaned) <= 45 and not is_bullet and any(k in low for k in ("education", "academic", "تحصیلات")):
-            section = "education"
-            continue
-        if len(cleaned) <= 45 and not is_bullet and any(k in low for k in ("competition", "award", "honor", "certificate")):
-            section = "awards"
-            continue
+        matched_heading = ""
+        inline_tail = ""
+        if not is_bullet:
+            if ":" in cleaned or "：" in cleaned:
+                head, tail = re.split(r"[:：]", cleaned, maxsplit=1)
+                head_low = head.strip().lower()
+                if len(head.strip()) <= 35:
+                    for sec_name, kws in _SECTION_RULES:
+                        if any(k in head_low for k in kws):
+                            matched_heading = sec_name
+                            inline_tail = tail.strip()
+                            break
+            if not matched_heading and len(cleaned) <= 45:
+                for sec_name, kws in _SECTION_RULES:
+                    if any(k in low for k in kws):
+                        matched_heading = sec_name
+                        break
 
+        if matched_heading:
+            section = matched_heading
+            if not inline_tail:
+                continue
+            cleaned = inline_tail
+            low = cleaned.lower()
+
+        lang_added = False
         if "toefl" in low or "ielts" in low or "cefr" in low:
             languages.append(cleaned)
+            lang_added = True
+
         if section == "skills":
-            parts = [p.strip() for p in re.split(r"[,|•·:]", cleaned) if p.strip()]
+            parts = [p.strip() for p in re.split(r"[,|•·;]", cleaned) if p.strip()]
             skills.extend(parts)
+        elif section == "languages" and not lang_added:
+            parts = [p.strip() for p in re.split(r"[,|•·;]", cleaned) if p.strip()]
+            languages.extend(parts)
         elif section == "projects":
-            if not is_bullet and projects and cleaned[0].islower():
+            if is_bullet and projects:
+                prev_out = projects[-1].verified_outcome
+                projects[-1].verified_outcome = f"{prev_out}; {cleaned}" if prev_out else cleaned[:240]
+            elif not is_bullet and projects and cleaned[0].islower():
                 projects[-1].title = f"{projects[-1].title} {cleaned}"[:220]
             elif len(projects) < 8 and len(cleaned) > 4:
                 projects.append(ProjectEntry(title=cleaned[:220]))
         elif section == "work":
-            if not is_bullet and work and cleaned[0].islower():
+            if is_bullet and work:
+                if len(work[-1].bullets) < 8:
+                    work[-1].bullets.append(cleaned[:240])
+            elif not is_bullet and work and cleaned[0].islower():
                 work[-1].role = f"{work[-1].role} {cleaned}"[:220]
             elif len(work) < 8 and len(cleaned) > 4:
                 work.append(WorkOrResearchEntry(role=cleaned[:220]))

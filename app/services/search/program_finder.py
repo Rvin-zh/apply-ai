@@ -35,9 +35,9 @@ async def _improve_programme_queries(
 ) -> tuple[str, str, str, str]:
     """Spell-correct typos, expand abbreviations, and build clean unquoted primary & broad search queries."""
     deg_kw = {"BSc": "BSc Bachelor", "MSc": "MSc Master", "PhD": "PhD Doctorate"}.get(degree_level, "MSc Master")
-    pref_en = user_preference if user_preference.isascii() else "Artificial Intelligence Machine Learning Computer Science"
+    pref_en = user_preference.strip() or "graduate"
     fallback_q1 = f"{university} {country} {deg_kw} {pref_en} degree programme"
-    fallback_q2 = f"{university} {deg_kw} programs informatics computer science data engineering AI"
+    fallback_q2 = f"{university} {deg_kw} {pref_en} programs"
 
     if not (settings.openai_api_key or settings.gemini_api_key):
         return university, pref_en, fallback_q1, fallback_q2
