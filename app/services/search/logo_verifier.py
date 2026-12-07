@@ -45,9 +45,7 @@ class UniversityContactInfo(BaseModel):
 def _is_logo_filename(url_or_name: str) -> bool:
     """Return True only when a URL or filename clearly refers to a university logo/seal/crest and not a campus/banner photo."""
     low = url_or_name.lower()
-    if low.endswith(".svg") or ".svg?" in low:
-        return False
-    bad = ("commons-logo", "wikidata", "wikipedia", "flag_of", "campus", "building", "stadium", "header", "banner", "slider")
+    bad = ("commons-logo", "wikidata", "wikipedia", "wikiquote", "wikinews", "wikisource", "wiktionary", "mediawiki", "flag_of", "campus", "building", "stadium", "header", "banner", "slider")
     if any(b in low for b in bad):
         return False
     good = ("logo", "seal", "emblem", "crest", "coat_of_arms", "arms", "arm", "brand", "mark", "آرم")
@@ -256,11 +254,13 @@ async def fetch_and_verify_university_header(
 
                 # Priority 3: Wikipedia prop=images filtered strictly to logo/seal/emblem filenames
                 if len(candidates) < 4:
-                    for wlang, wtitle in sitelinks[:3]:
+                    preferred = {"en", "fa", "de", "fr", "it", "es", "nl"}
+                    ordered_links = sorted(sitelinks, key=lambda pair: (0 if pair[0] in preferred else 1, pair[0]))
+                    for wlang, wtitle in ordered_links[:5]:
                         wiki = await _safe_get(
                             client,
                             f"https://{wlang}.wikipedia.org/w/api.php",
-                            params={"action": "query", "titles": wtitle, "prop": "images", "imlimit": 30, "format": "json"},
+                            params={"action": "query", "titles": wtitle, "prop": "images", "imlimit": 100, "format": "json"},
                             headers=_UA,
                         )
                         if not wiki or wiki.status_code != 200:
@@ -272,7 +272,7 @@ async def fetch_and_verify_university_header(
                                 t_name = im.get("title", "")
                                 if _is_logo_filename(t_name):
                                     matched_files.append(t_name)
-                        for ftitle in matched_files[:3]:
+                        for ftitle in matched_files[:4]:
                             info = await _safe_get(
                                 client,
                                 f"https://{wlang}.wikipedia.org/w/api.php",
@@ -284,7 +284,7 @@ async def fetch_and_verify_university_header(
                                 for ip in ipages.values():
                                     ii = (ip.get("imageinfo") or [{}])[0]
                                     u = ii.get("thumburl") or ii.get("url") or ""
-                                    if u and not u.lower().endswith(".svg") and u not in candidates:
+                                    if u and u not in candidates:
                                         candidates.append(u)
 
                 for cand_url in candidates[:8]:
