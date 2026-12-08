@@ -770,3 +770,16 @@ async def test_openalex_affiliation_filter_email_fail_closed_and_gap_humanizer(m
     assert "گیت‌هاب" in q_links and q_links != "public_links"
 
 
+def test_sop_persian_quality_and_goal_presets() -> None:
+    from app.bot.bot import _SOP_GOAL_PRESETS, _SOP_QUALITY_PRESETS, _sop_fit_keyboard, _sop_goal_keyboard
+
+    assert len(_SOP_QUALITY_PRESETS) == 9
+    assert len(_SOP_GOAL_PRESETS) == 8
+    fit_kb = _sop_fit_keyboard("fa", [0, 3])
+    assert any("تایید (2/۵)" in b.text for row in fit_kb.inline_keyboard for b in row)
+    goal_kb = _sop_goal_keyboard("fa")
+    goal_cbs = [b.callback_data for row in goal_kb.inline_keyboard for b in row]
+    assert "sop_goal:pick:0" in goal_cbs and "sop_goal:pick:7" in goal_cbs
+
+
+

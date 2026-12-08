@@ -1389,6 +1389,70 @@ async def _build_sop_uni_context(db: AsyncSession, mem: UserMemory, lang: str) -
     return "\n".join(lines) if lines else f"• {html.escape(mem.target_university)}"
 
 
+_SOP_GOAL_PRESETS: list[tuple[str, str, str]] = [
+    (
+        "کسب جایگاه رهبری/مدیریتی در یک شرکت برتر",
+        "Obtain a leadership position in a top company",
+        "Obtain a leadership position in a top company in the field.",
+    ),
+    (
+        "تدریس در دانشگاه و الهام‌بخشی به نسل بعدی",
+        "Teach at university & inspire next generation",
+        "Teach at the university level and inspire the next generation of professionals.",
+    ),
+    (
+        "توسعه راه‌حل‌های نوآورانه برای مسائل واقعی",
+        "Develop innovative solutions to real-world problems",
+        "Develop and implement innovative solutions to real-world problems in the field.",
+    ),
+    (
+        "مشارکت در تدوین سیاست‌ها و رویه‌های تاثیرگذار اجتماعی",
+        "Contribute to policies with positive social impact",
+        "Contribute to the development of policies or practices that have a positive impact on society.",
+    ),
+    (
+        "راه‌اندازی شرکت مشاوره یا کسب‌وکار کارآفرینانه",
+        "Establish a consulting or entrepreneurial venture",
+        "Establish a successful consulting or entrepreneurial venture in the field.",
+    ),
+    (
+        "اخذ دکتری و تبدیل شدن به متخصص مرجع حوزه",
+        "Earn a doctoral degree & become subject expert",
+        "Earn a doctoral degree and become a subject matter expert in the field.",
+    ),
+    (
+        "انتشار پژوهش در ژورنال‌های معتبر و کنفرانس‌ها",
+        "Publish research in high-impact journals & conferences",
+        "Publish research in high-impact academic journals and present at conferences.",
+    ),
+    (
+        "فعالیت تخصصی در سازمان‌های غیرانتفاعی یا دولتی",
+        "Work for a non-profit or governmental organization",
+        "Use expertise in the field to work for a non-profit or governmental organization.",
+    ),
+]
+
+_SOP_QUALITY_PRESETS: list[tuple[str, str, str]] = [
+    (
+        "اساتید مجرب، فارغ‌التحصیلان و امکانات پژوهشی",
+        "Expert faculty, alumni & research facilities",
+        "Expert faculty, alumni, and research facilities",
+    ),
+    ("برنامه درسی (Curriculum) عالی", "Excellent curriculum", "Excellent curriculum"),
+    ("تنوع بالای دروس اختیاری", "Wide range of optional courses", "Wide range of optional courses"),
+    ("برنامه Co-Op و کارآموزی", "Co-Op program", "Co-Op program"),
+    ("اعتبار و شهرت بالای دانشگاه", "Well reputed college/university", "Well-reputed college/university"),
+    ("فرصت‌های بورسیه و فاند", "Scholarship opportunities", "Scholarship opportunities"),
+    ("حمایت از دانشجویان بین‌المللی", "Support for international students", "Support for international students"),
+    ("حمایت از کاریابی و اشتغال", "Support for placements", "Support for placements"),
+    (
+        "انجمن‌های دانشجویی هم‌راستا با علایق من",
+        "Campus student organizations aligned with interests",
+        "Campus student organizations that align with my interests",
+    ),
+]
+
+
 def sop_step_keyboard(lang: str, step_tag: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -1396,6 +1460,31 @@ def sop_step_keyboard(lang: str, step_tag: str) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text=t("btn_skip", lang), callback_data=f"sop:skip_{step_tag}")],
         ]
     )
+
+
+def _sop_fit_keyboard(lang: str, selected: list[int] | None = None) -> InlineKeyboardMarkup:
+    sel = set(selected or [])
+    rows: list[list[InlineKeyboardButton]] = []
+    for idx, (fa_lbl, en_lbl, _) in enumerate(_SOP_QUALITY_PRESETS):
+        mark = "✅ " if idx in sel else "▫️ "
+        lbl = fa_lbl if lang == "fa" else en_lbl
+        rows.append([InlineKeyboardButton(text=f"{mark}{lbl}", callback_data=f"sop_qual:toggle:{idx}")])
+    if sel:
+        confirm_lbl = f"✅ تایید ({len(sel)}/۵) و ادامه" if lang == "fa" else f"✅ Confirm ({len(sel)}/5) & Continue"
+        rows.append([InlineKeyboardButton(text=confirm_lbl, callback_data="sop_qual:done")])
+    rows.append([InlineKeyboardButton(text=t("btn_ai_fill", lang), callback_data="sop:ai_fill:fit")])
+    rows.append([InlineKeyboardButton(text=t("btn_skip", lang), callback_data="sop:skip_fit")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _sop_goal_keyboard(lang: str) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for idx, (fa_lbl, en_lbl, _) in enumerate(_SOP_GOAL_PRESETS):
+        lbl = fa_lbl if lang == "fa" else en_lbl
+        rows.append([InlineKeyboardButton(text=f"🎯 {lbl}", callback_data=f"sop_goal:pick:{idx}")])
+    rows.append([InlineKeyboardButton(text=t("btn_ai_fill", lang), callback_data="sop:ai_fill:goal")])
+    rows.append([InlineKeyboardButton(text=t("btn_skip", lang), callback_data="sop:skip_goal")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 _INVALID_NAMES = {"academic cv", "curriculum vitae", "cv", "resume", "résumé"}
@@ -1427,12 +1516,13 @@ async def _advance_to_sop_proof(message: Message, db: AsyncSession, mem: UserMem
 
 
 async def _advance_to_sop_fit(message: Message, db: AsyncSession, mem: UserMemory, lang: str, edit: bool = False) -> None:
+    _set_user_rule_kv(mem, "sop_qualities", "[]")
     update_working_state(mem, step="awaiting_sop_uni_fit")
     await db.commit()
     uni = mem.target_university or "target university"
     ctx_txt = await _build_sop_uni_context(db, mem, lang)
     txt = t("ask_sop_uni_fit", lang, university=uni, context=ctx_txt)
-    kb = sop_step_keyboard(lang, "fit")
+    kb = _sop_fit_keyboard(lang, [])
     await (message.edit_text(txt, reply_markup=kb) if edit else message.answer(txt, reply_markup=kb))
 
 
@@ -1441,7 +1531,7 @@ async def _advance_to_sop_goal(message: Message, db: AsyncSession, mem: UserMemo
     await db.commit()
     uni = mem.target_university or "target university"
     txt = t("ask_sop_goal", lang, university=uni)
-    kb = sop_step_keyboard(lang, "goal")
+    kb = _sop_goal_keyboard(lang)
     await (message.edit_text(txt, reply_markup=kb) if edit else message.answer(txt, reply_markup=kb))
 
 
@@ -1565,6 +1655,7 @@ async def cb_start_sop(callback: CallbackQuery) -> None:
         bank.sop_inputs = SOPInputs()
         upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
         _set_user_rule_kv(mem, "pending_ai_fill", "")
+        _set_user_rule_kv(mem, "sop_qualities", "[]")
         update_working_state(mem, step="awaiting_sop_question")
         await db.commit()
         txt = t("ask_sop_question", lang, projects=_format_sop_projects_hint(bank, lang))
@@ -1766,6 +1857,74 @@ async def cb_sop_skip_goal(callback: CallbackQuery) -> None:
     async with async_session_factory() as db:
         mem = await get_or_create_memory(db, user_id)
         await _finalize_sop(callback.message, mem, db, user_id, mem.lang)
+
+
+@dp.callback_query(F.data.startswith("sop_qual:"))
+async def cb_sop_quality_action(callback: CallbackQuery) -> None:
+    user_id = str(callback.from_user.id)
+    parts = callback.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        try:
+            selected = [int(i) for i in json.loads(_get_user_rule_kv(mem, "sop_qualities") or "[]")]
+        except Exception:
+            selected = []
+
+        if action == "toggle" and len(parts) == 3:
+            idx = int(parts[2])
+            if idx in selected:
+                selected.remove(idx)
+            else:
+                if len(selected) >= 5:
+                    await callback.answer(
+                        "حداکثر ۵ مورد می‌توانید انتخاب کنید." if lang == "fa" else "You can select up to 5 options.",
+                        show_alert=False,
+                    )
+                    return
+                selected.append(idx)
+            _set_user_rule_kv(mem, "sop_qualities", json.dumps(selected))
+            await db.commit()
+            await callback.answer()
+            await callback.message.edit_reply_markup(reply_markup=_sop_fit_keyboard(lang, selected))
+            return
+
+        if action == "done":
+            await callback.answer()
+            if selected:
+                bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+                chosen_en = [_SOP_QUALITY_PRESETS[i][2] for i in selected if 0 <= i < len(_SOP_QUALITY_PRESETS)]
+                chosen_lbl = ", ".join(
+                    _SOP_QUALITY_PRESETS[i][0 if lang == "fa" else 1] for i in selected if 0 <= i < len(_SOP_QUALITY_PRESETS)
+                )
+                bank.sop_inputs.selected_courses_labs = chosen_en
+                upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+                _set_user_rule_kv(mem, "sop_qualities", "[]")
+                await db.commit()
+                await callback.message.edit_text(f"✅ {html.escape(chosen_lbl)}")
+                await _advance_to_sop_goal(callback.message, db, mem, lang, edit=False)
+                return
+            await _advance_to_sop_goal(callback.message, db, mem, lang, edit=True)
+
+
+@dp.callback_query(F.data.startswith("sop_goal:pick:"))
+async def cb_sop_goal_pick(callback: CallbackQuery) -> None:
+    await callback.answer()
+    idx = int(callback.data.split(":", 2)[2])
+    if not (0 <= idx < len(_SOP_GOAL_PRESETS)):
+        return
+    user_id = str(callback.from_user.id)
+    async with async_session_factory() as db:
+        mem = await get_or_create_memory(db, user_id)
+        lang = mem.lang
+        fa_lbl, en_lbl, en_val = _SOP_GOAL_PRESETS[idx]
+        bank = VerifiedFactBank.model_validate(mem.fact_bank or {})
+        bank.sop_inputs.post_grad_goal = en_val
+        upsert_fact_slice(mem, "sop_inputs", bank.sop_inputs)
+        await db.commit()
+        await callback.message.edit_text(f"✅ {html.escape(fa_lbl if lang == 'fa' else en_lbl)}")
+        await _finalize_sop(callback.message, mem, db, user_id, lang)
 
 
 def _extract_clean_uni(raw_uni: str) -> str:
